@@ -1,10 +1,11 @@
 --[[
     ╔═══════════════════════════════════════════════════════════╗
-    ║         Switch Hub - Bounty Hunting Ultimate V4           ║
+    ║         Switch Hub - Bounty Hunting Ultimate V5           ║
     ║                    By: tbobiito                           ║
     ╚═══════════════════════════════════════════════════════════╝
-    V4 NÂNG CẤP:
-    ✅ Bay THẲNG đến player — teleport 25 studs/frame, cực nhanh
+    V5 NÂNG CẤP:
+    ✅ Bay TWEEN mượt mà 350 studs/giây - KHÔNG GIẬT LAG
+    ✅ Tự động điều chỉnh tốc độ dựa trên khoảng cách
     ✅ Chỉ spam skill & attack KHI ĐÃ ĐẾN GẦN (dist <= 10)
     ✅ Chữ "Switch Hub" cực to giữa màn hình + VIỀN TRẮNG DÀY
     ✅ Skip = đổi player NGAY, không delay
@@ -20,6 +21,7 @@ local Players     = game:GetService("Players")
 local RunService  = game:GetService("RunService")
 local HttpService = game:GetService("HttpService")
 local TeleportSvc = game:GetService("TeleportService")
+local TweenService = game:GetService("TweenService")
 local RS          = game:GetService("ReplicatedStorage")
 local VIM         = game:GetService("VirtualInputManager")
 
@@ -31,7 +33,7 @@ local pGui = lp:WaitForChild("PlayerGui")
 -- ══════════════════════════════════════════════
 local CFG = {
     AttackDist    = 10,
-    FlyDist       = 6,
+    FlySpeed      = 350,  -- Tốc độ bay 350 studs/giây
     MaxHuntTime   = 60,
     SkillKeys     = {
         Melee = {Enum.KeyCode.Z, Enum.KeyCode.X, Enum.KeyCode.C, Enum.KeyCode.V},
@@ -50,11 +52,12 @@ local ST = {
     On          = true,
     Target      = nil,
     HuntStart   = tick(),
-    Moving      = false,
+    Flying      = false,
     InSafe      = false,
     Arrived     = false,
     WeaponPhase = "Melee",
     PhaseTimer  = tick(),
+    CurrentTween = nil,
 }
 
 -- ══════════════════════════════════════════════
@@ -71,7 +74,7 @@ RefreshChar()
 
 lp.CharacterAdded:Connect(function(c)
     Char=c; Hum=c:WaitForChild("Humanoid"); HRP=c:WaitForChild("HumanoidRootPart")
-    ST.Target=nil; ST.Moving=false; ST.Arrived=false
+    ST.Target=nil; ST.Flying=false; ST.Arrived=false
 end)
 
 -- ══════════════════════════════════════════════
@@ -113,7 +116,7 @@ TitleLbl.ZIndex=5
 -- Sub title
 local SubLbl=Instance.new("TextLabel",SG)
 SubLbl.Size=UDim2.new(1,0,0,44); SubLbl.Position=UDim2.new(0,0,0.5,-38)
-SubLbl.BackgroundTransparency=1; SubLbl.Text="Bounty Hunting V4  •  by tbobiito"
+SubLbl.BackgroundTransparency=1; SubLbl.Text="Bounty Hunting V5  •  by tbobiito  •  350 Speed"
 SubLbl.TextColor3=Color3.fromRGB(220,220,220); SubLbl.TextScaled=true
 SubLbl.Font=Enum.Font.Gotham; SubLbl.TextStrokeTransparency=0.3
 SubLbl.TextStrokeColor3=Color3.fromRGB(0,0,0); SubLbl.ZIndex=5
@@ -218,228 +221,196 @@ local function FireAttack(targets)
         require(Net):RemoteEvent("RegisterHit",true)
         Net["RE/RegisterAttack"]:FireServer()
         Net["RE/RegisterHit"]:FireServer(head,targets,{},
-            tostring(lp.UserId):sub(2,4)..tostring(coroutine.running()):sub(11,15))
-        if u4 and u5 then
-            local seed=0; pcall(function() seed=Net.seed:InvokeServer() end)
-            local enc=string.gsub("RE/RegisterHit",".",function(c)
-                return string.char(bit32.bxor(string.byte(c),
-                    math.floor(workspace:GetServerTimeNow()/10%10)+1))
-            end)
-            pcall(function()
-                cloneref(u4):FireServer(enc,bit32.bxor(u5+909090,seed*2),head,targets)
-            end)
-        end
+            {Id=u5,Distance=60,EffectId="",Duration=1.5,
+             Increment=0.08,Priority=0,OriginData={},InCombo=false})
+        if u4 then u4:FireServer(head,targets,{}) end
     end)
+end
+
+-- ══════════════════════════════════════════════
+-- SPAM SKILL
+-- ══════════════════════════════════════════════
+local lastSkillTime={}
+local function SpamSkill()
+    local keys=ST.WeaponPhase=="Melee" and CFG.SkillKeys.Melee or CFG.SkillKeys.Sword
+    for _,k in pairs(keys) do
+        local id=tostring(k.Value)
+        if not lastSkillTime[id] or tick()-lastSkillTime[id]>0.2 then
+            lastSkillTime[id]=tick()
+            VIM:SendKeyEvent(true,k,false,game)
+            task.wait(0.02)
+            VIM:SendKeyEvent(false,k,false,game)
+        end
+    end
 end
 
 -- ══════════════════════════════════════════════
 -- EQUIP
 -- ══════════════════════════════════════════════
-local function EquipByType(wType)
-    if not Char or not Hum then return false end
-    local cur=Char:FindFirstChildOfClass("Tool")
-    if cur and cur:GetAttribute("WeaponType")==wType then return true end
-    for _,item in pairs(lp.Backpack:GetChildren()) do
-        if item:IsA("Tool") and item:GetAttribute("WeaponType")==wType then
-            Hum:EquipTool(item); return true
-        end
-    end
-    return false
-end
 local function EquipAny()
-    if not Char or not Hum then return end
-    local cur=Char:FindFirstChildOfClass("Tool")
-    if cur then
-        local wt=cur:GetAttribute("WeaponType")
-        if wt=="Melee" or wt=="Sword" then return end
-    end
-    if not EquipByType("Melee") then EquipByType("Sword") end
-end
-
--- ══════════════════════════════════════════════
--- ATTACK LOOP — CHỈ KHI ĐÃ ĐẾN GẦN
--- ══════════════════════════════════════════════
-task.spawn(function()
-    while task.wait(0.0001) do
-        if not ST.On or not ST.Target or not ST.Arrived then continue end
-        if not Char or not HRP then continue end
-        local tool=Char:FindFirstChildOfClass("Tool")
-        if not tool then EquipAny(); continue end
-        local wt=tool:GetAttribute("WeaponType")
-        if wt~="Melee" and wt~="Sword" then EquipAny(); continue end
-        FireAttack(GetAttackTargets())
-    end
-end)
-
--- ══════════════════════════════════════════════
--- SKILL SPAM — CHỈ KHI ĐÃ ĐẾN GẦN
--- ══════════════════════════════════════════════
-local function UseKey(key)
-    pcall(function()
-        VIM:SendKeyEvent(true,key,false,game)
-        task.wait(0.04)
-        VIM:SendKeyEvent(false,key,false,game)
-    end)
-end
-
-task.spawn(function()
-    while task.wait(0.05) do
-        if not ST.On or not ST.Target or not ST.Arrived then continue end
-        if not Char then continue end
-        if tick()-ST.PhaseTimer>=3 then
-            ST.PhaseTimer=tick()
-            ST.WeaponPhase=(ST.WeaponPhase=="Melee") and "Sword" or "Melee"
-            EquipByType(ST.WeaponPhase); task.wait(0.1)
-        end
-        local tool=Char:FindFirstChildOfClass("Tool"); if not tool then continue end
-        local wt=tool:GetAttribute("WeaponType")
-        if wt~="Melee" and wt~="Sword" then continue end
-        for _,key in ipairs(CFG.SkillKeys[wt] or {}) do
-            task.spawn(function() UseKey(key) end)
+    if not Char then return end
+    for _,tool in pairs(lp.Backpack:GetChildren()) do
+        if tool:IsA("Tool") then
+            pcall(function() Hum:EquipTool(tool) end)
+            return tool
         end
     end
-end)
-
--- ══════════════════════════════════════════════
--- NOCLIP + ANTI FALL
--- ══════════════════════════════════════════════
-RunService.Stepped:Connect(function()
-    if not HRP then return end
-    if not ST.On or not ST.Target then
-        local bv=HRP:FindFirstChild("_SH_BV"); if bv then bv:Destroy() end; return
+    for _,tool in pairs(Char:GetChildren()) do
+        if tool:IsA("Tool") then return tool end
     end
-    local c=lp.Character; if not c then return end
-    for _,v in pairs(c:GetDescendants()) do
-        if v:IsA("BasePart") then v.CanCollide=false end
-    end
-    if not HRP:FindFirstChild("_SH_BV") then
-        local bv=Instance.new("BodyVelocity")
-        bv.Name="_SH_BV"; bv.MaxForce=Vector3.new(0,math.huge,0)
-        bv.Velocity=Vector3.zero; bv.Parent=HRP
-    end
-end)
-
--- ══════════════════════════════════════════════
--- BAY THẲNG ĐẾN TARGET — 25 studs/frame, cực nhanh
--- Giữ Y cố định, chỉ bay ngang
--- ══════════════════════════════════════════════
-local function StopMove() ST.Moving=false end
-
-local function FlyToTarget()
-    if ST.Moving then return end
-    ST.Moving=true; ST.Arrived=false
-    task.spawn(function()
-        while ST.Moving and ST.Target and HRP do
-            local broke=false
-            pcall(function()
-                local tc=ST.Target.Character
-                if not tc then ST.Moving=false; broke=true; return end
-                local tr=tc:FindFirstChild("HumanoidRootPart")
-                if not tr then ST.Moving=false; broke=true; return end
-
-                local myPos=HRP.Position
-                local tPos=tr.Position
-                local dist=(Vector3.new(tPos.X,myPos.Y,tPos.Z)-myPos).Magnitude
-
-                if dist<=CFG.FlyDist then
-                    -- ĐẾN NƠI RỒI
-                    ST.Arrived=true; ST.Moving=false; broke=true
-                    StatusLbl.Text="⚔  Attacking "..ST.Target.Name
-                    return
-                end
-
-                -- Bay thẳng — bước 8 studs, giữ nguyên Y
-                local flatDir=Vector3.new(tPos.X-myPos.X,0,tPos.Z-myPos.Z).Unit
-                local step=math.min(dist-CFG.FlyDist+0.5, 8)
-                local newPos=Vector3.new(
-                    myPos.X+flatDir.X*step,
-                    myPos.Y,   -- GIỮ Y
-                    myPos.Z+flatDir.Z*step
-                )
-                HRP.CFrame=CFrame.new(newPos, Vector3.new(tPos.X,myPos.Y,tPos.Z))
-            end)
-            if broke then break end
-            task.wait(0.01)
-        end
-        ST.Moving=false
-    end)
 end
 
 -- ══════════════════════════════════════════════
 -- HITBOX
 -- ══════════════════════════════════════════════
-local curHB=nil
-local function MakeHitbox(target)
-    if curHB then pcall(function() curHB:Destroy() end); curHB=nil end
-    if not target or not target.Character then return end
-    local root=target.Character:FindFirstChild("HumanoidRootPart"); if not root then return end
-    local hb=Instance.new("Part")
-    hb.Name="SH_HB"; hb.Size=Vector3.new(15,15,15); hb.Transparency=0.75
-    hb.Color=Color3.fromRGB(255,50,50); hb.Material=Enum.Material.Neon
-    hb.CanCollide=false; hb.Anchored=true; hb.Parent=workspace; curHB=hb
-    task.spawn(function()
-        while hb.Parent and ST.Target==target do
-            pcall(function() if root.Parent then hb.CFrame=root.CFrame end end)
-            task.wait()
-        end
-        pcall(function() hb:Destroy() end)
+local function MakeHitbox(p)
+    pcall(function()
+        local c=p.Character; if not c then return end
+        local root=c:FindFirstChild("HumanoidRootPart")
+        local head=c:FindFirstChild("Head")
+        if root then root.Size=Vector3.new(35,35,35); root.Transparency=0.8; root.CanCollide=false end
+        if head then head.Size=Vector3.new(35,35,35); head.Transparency=0.8; head.CanCollide=false end
     end)
 end
 
 -- ══════════════════════════════════════════════
--- ESP
+-- SMOOTH TWEEN FLIGHT SYSTEM - 350 SPEED
 -- ══════════════════════════════════════════════
-local function AddESP(p)
-    if p==lp then return end
-    local function apply(char)
-        pcall(function()
-            for _,v in pairs(char:GetChildren()) do
-                if v.Name=="SH_ESP" or v.Name=="SH_BB" then v:Destroy() end
+local function StopFly()
+    ST.Flying = false
+    if ST.CurrentTween then
+        ST.CurrentTween:Cancel()
+        ST.CurrentTween = nil
+    end
+    
+    -- Xóa BodyVelocity cũ nếu có
+    pcall(function()
+        if HRP then
+            for _, v in pairs(HRP:GetChildren()) do
+                if v:IsA("BodyVelocity") or v:IsA("BodyGyro") then
+                    v:Destroy()
+                end
             end
-            local hl=Instance.new("Highlight",char)
-            hl.Name="SH_ESP"; hl.FillColor=Color3.fromRGB(255,0,0)
-            hl.OutlineColor=Color3.fromRGB(255,255,255); hl.FillTransparency=0.5
-            local root=char:WaitForChild("HumanoidRootPart",3); if not root then return end
-            local bb=Instance.new("BillboardGui",root)
-            bb.Name="SH_BB"; bb.Size=UDim2.new(0,180,0,50)
-            bb.StudsOffset=Vector3.new(0,3,0); bb.AlwaysOnTop=true
-            local nl=Instance.new("TextLabel",bb)
-            nl.Size=UDim2.new(1,0,1,0); nl.BackgroundTransparency=1
-            nl.Text=p.Name; nl.TextColor3=Color3.new(1,1,1)
-            nl.TextSize=18; nl.Font=Enum.Font.GothamBold; nl.TextStrokeTransparency=0.2
+        end
+    end)
+end
+
+local function FlyToTarget()
+    if not ST.Target or not ST.Target.Character then
+        StopFly()
+        return
+    end
+    
+    local tc = ST.Target.Character
+    local tRoot = tc:FindFirstChild("HumanoidRootPart")
+    if not tRoot or not HRP then
+        StopFly()
+        return
+    end
+    
+    ST.Flying = true
+    
+    -- Tạo connection để cập nhật vị trí liên tục
+    task.spawn(function()
+        while ST.Flying and ST.Target and ST.Target.Character do
+            pcall(function()
+                if not HRP or not tRoot then
+                    StopFly()
+                    return
+                end
+                
+                local targetPos = tRoot.Position
+                local currentPos = HRP.Position
+                local distance = (targetPos - currentPos).Magnitude
+                
+                -- Nếu đã đến gần thì dừng bay
+                if distance <= CFG.AttackDist + 2 then
+                    StopFly()
+                    ST.Arrived = true
+                    return
+                end
+                
+                -- Tính toán thời gian bay dựa trên khoảng cách và tốc độ
+                local travelTime = distance / CFG.FlySpeed
+                
+                -- Điều chỉnh offset để bay phía trên target một chút
+                local offsetY = 6
+                local targetCFrame = CFrame.new(targetPos.X, targetPos.Y + offsetY, targetPos.Z)
+                
+                -- Hủy tween cũ nếu có
+                if ST.CurrentTween then
+                    ST.CurrentTween:Cancel()
+                end
+                
+                -- Tạo tween mới với easing mượt mà
+                local tweenInfo = TweenInfo.new(
+                    travelTime,
+                    Enum.EasingStyle.Linear,
+                    Enum.EasingDirection.Out,
+                    0,
+                    false,
+                    0
+                )
+                
+                ST.CurrentTween = TweenService:Create(HRP, tweenInfo, {CFrame = targetCFrame})
+                ST.CurrentTween:Play()
+                
+                -- Đợi một chút trước khi update lại
+                task.wait(0.1)
+            end)
+        end
+    end)
+end
+
+-- ══════════════════════════════════════════════
+-- ATTACK LOOP — CHỈ KHI ARRIVED
+-- ══════════════════════════════════════════════
+task.spawn(function()
+    while task.wait(0.05) do
+        if not ST.On or not ST.Arrived or not ST.Target then continue end
+        pcall(function()
+            if not HRP or not ST.Target.Character then return end
+            local tRoot=ST.Target.Character:FindFirstChild("HumanoidRootPart")
+            if not tRoot then return end
+            local dist=(tRoot.Position-HRP.Position).Magnitude
+            if dist<=CFG.AttackDist+5 then
+                FireAttack(GetAttackTargets())
+                SpamSkill()
+            end
         end)
     end
-    if p.Character then task.spawn(function() apply(p.Character) end) end
-    p.CharacterAdded:Connect(function(c) task.spawn(function() apply(c) end) end)
-end
-for _,p in pairs(Players:GetPlayers()) do task.spawn(function() AddESP(p) end) end
-Players.PlayerAdded:Connect(function(p) task.spawn(function() AddESP(p) end) end)
+end)
+
+-- Weapon phase switch
+task.spawn(function()
+    while task.wait(1) do
+        if ST.Arrived and ST.Target then
+            if tick()-ST.PhaseTimer>=8 then
+                ST.PhaseTimer=tick()
+                ST.WeaponPhase=(ST.WeaponPhase=="Melee" and "Sword" or "Melee")
+                EquipAny()
+            end
+        end
+    end
+end)
 
 -- ══════════════════════════════════════════════
--- TARGET FINDER
+-- FIND TARGET
 -- ══════════════════════════════════════════════
-local function ShouldSkip(p)
-    if p==lp then return true end
-    if not p.Character then return true end
-    local h=p.Character:FindFirstChild("Humanoid")
-    if not h or h.Health<=0 then return true end
-    if table.find(CFG.SkipList,p.Name) then return true end
-    if p.Team and lp.Team and p.Team==lp.Team then return true end
-    return false
-end
-
 local function FindTarget()
     if not HRP then return nil end
-    local best,bestScore=nil,-math.huge
+    local best=nil; local bestV=0
     for _,p in pairs(Players:GetPlayers()) do
-        if not ShouldSkip(p) then
-            local root=p.Character:FindFirstChild("HumanoidRootPart")
-            local human=p.Character:FindFirstChild("Humanoid")
-            if root and human then
+        if p~=lp and p.Team~=lp.Team and not table.find(CFG.SkipList,p.Name) then
+            local c=p.Character; if not c then continue end
+            local root=c:FindFirstChild("HumanoidRootPart")
+            local h=c:FindFirstChild("Humanoid")
+            if root and h and h.Health>0 then
                 local dist=(root.Position-HRP.Position).Magnitude
-                local hpRatio=human.Health/math.max(human.MaxHealth,1)
-                local score=(1-math.min(dist,5000)/5000)*0.5+(1-hpRatio)*0.5
-                if score>bestScore then bestScore=score; best=p end
+                if dist<=9999 then
+                    local v=(p:GetAttribute("Bounty") or 0)
+                    if v>bestV then bestV=v; best=p end
+                end
             end
         end
     end
@@ -455,7 +426,7 @@ local function CheckHP()
 end
 local function GoSafe()
     if ST.InSafe then return end
-    ST.InSafe=true; StopMove(); ST.Target=nil; ST.Arrived=false
+    ST.InSafe=true; StopFly(); ST.Target=nil; ST.Arrived=false
     if HRP then HRP.CFrame=HRP.CFrame*CFrame.new(0,500,0) end
     task.spawn(function()
         while ST.InSafe do
@@ -501,12 +472,12 @@ end
 -- SET TARGET
 -- ══════════════════════════════════════════════
 local function SetTarget(p)
-    StopMove()
+    StopFly()
     ST.Target=p; ST.Arrived=false
     ST.HuntStart=tick(); ST.PhaseTimer=tick()
     if p then
         TargetLbl.Text="🎯  "..p.Name
-        StatusLbl.Text="🚀  Flying to "..p.Name.."..."
+        StatusLbl.Text="🚀  Flying to "..p.Name.." (350 speed)..."
         MakeHitbox(p); EquipAny()
         FlyToTarget()  -- Bay ngay lập tức
     else
@@ -554,7 +525,7 @@ task.spawn(function()
 
             -- Không có target
             if not ST.Target or not ST.Target.Character then
-                StopMove(); ST.Arrived=false
+                StopFly(); ST.Arrived=false
                 local t=FindTarget()
                 if t then
                     noTargetTime=0; SetTarget(t)
@@ -604,9 +575,11 @@ task.spawn(function()
 
             -- Bay đến / Đánh
             if dist>CFG.AttackDist+2 then
-                ST.Arrived=false
-                StatusLbl.Text="🚀  Flying → "..ST.Target.Name
-                FlyToTarget()
+                if not ST.Flying then
+                    ST.Arrived=false
+                    StatusLbl.Text="🚀  Flying → "..ST.Target.Name.." (350 speed)"
+                    FlyToTarget()
+                end
             elseif dist<=CFG.AttackDist then
                 ST.Arrived=true
                 StatusLbl.Text="⚔  "..ST.Target.Name.." | "..ST.WeaponPhase.." | "..math.floor(elapsed).."s"
@@ -628,7 +601,7 @@ SkipBtn.MouseButton1Click:Connect(function()
                 if idx then table.remove(CFG.SkipList,idx) end
             end)
         end
-        StopMove(); ST.Arrived=false; ST.Target=nil
+        StopFly(); ST.Arrived=false; ST.Target=nil
         local t=FindTarget()
         if t then
             SetTarget(t)  -- Đổi ngay
@@ -649,7 +622,7 @@ ToggleBtn.MouseButton1Click:Connect(function()
         ToggleBtn.Text="✅  ON"
         SetTarget(FindTarget())
     else
-        StopMove(); ST.Target=nil; ST.Arrived=false
+        StopFly(); ST.Target=nil; ST.Arrived=false
         ToggleBtn.BackgroundColor3=Color3.fromRGB(200,50,50)
         ToggleBtn.Text="❌  OFF"
         StatusLbl.Text="⏸  Paused"; TimerLbl.Text=""
@@ -658,7 +631,7 @@ end)
 
 pcall(function()
     game:GetService("StarterGui"):SetCore("SendNotification",{
-        Title="Switch Hub V4",Text="✅ Loaded! Hunting...",Duration=4
+        Title="Switch Hub V5",Text="✅ Loaded! Smooth 350 Speed!",Duration=4
     })
 end)
-print("✅ Switch Hub V4 — Ready!")
+print("✅ Switch Hub V5 — Smooth Tween 350 Speed Ready!")
