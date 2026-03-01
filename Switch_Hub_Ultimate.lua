@@ -5,7 +5,8 @@
     ╚═══════════════════════════════════════════════════════════╝
     V5 NÂNG CẤP:
     ✅ Bay TWEEN mượt mà 350 studs/giây - KHÔNG GIẬT LAG
-    ✅ Tự động điều chỉnh tốc độ dựa trên khoảng cách
+    ✅ Chỉ tìm player level 2300-2800 để kill
+    ✅ Tự động hop server khi ≥9 players
     ✅ Chỉ spam skill & attack KHI ĐÃ ĐẾN GẦN (dist <= 10)
     ✅ Chữ "Switch Hub" cực to giữa màn hình + VIỀN TRẮNG DÀY
     ✅ Skip = đổi player NGAY, không delay
@@ -35,6 +36,8 @@ local CFG = {
     AttackDist    = 10,
     FlySpeed      = 350,  -- Tốc độ bay 350 studs/giây
     MaxHuntTime   = 60,
+    MinLevel      = 2300, -- Level tối thiểu
+    MaxLevel      = 2800, -- Level tối đa
     SkillKeys     = {
         Melee = {Enum.KeyCode.Z, Enum.KeyCode.X, Enum.KeyCode.C, Enum.KeyCode.V},
         Sword = {Enum.KeyCode.Z, Enum.KeyCode.X, Enum.KeyCode.C},
@@ -116,7 +119,7 @@ TitleLbl.ZIndex=5
 -- Sub title
 local SubLbl=Instance.new("TextLabel",SG)
 SubLbl.Size=UDim2.new(1,0,0,44); SubLbl.Position=UDim2.new(0,0,0.5,-38)
-SubLbl.BackgroundTransparency=1; SubLbl.Text="Bounty Hunting V5  •  by tbobiito  •  350 Speed"
+SubLbl.BackgroundTransparency=1; SubLbl.Text="Lv.2300-2800  •  350 Speed  •  Auto Hop 9+ Players"
 SubLbl.TextColor3=Color3.fromRGB(220,220,220); SubLbl.TextScaled=true
 SubLbl.Font=Enum.Font.Gotham; SubLbl.TextStrokeTransparency=0.3
 SubLbl.TextStrokeColor3=Color3.fromRGB(0,0,0); SubLbl.ZIndex=5
@@ -395,25 +398,127 @@ task.spawn(function()
 end)
 
 -- ══════════════════════════════════════════════
+-- GET PLAYER LEVEL
+-- ══════════════════════════════════════════════
+local function GetPlayerLevel(player)
+    local level = 0
+    
+    -- Method 1: Check player attributes
+    level = player:GetAttribute("Level") or player:GetAttribute("Lv")
+    if level and level > 0 then return tonumber(level) end
+    
+    -- Method 2: Check leaderstats
+    pcall(function()
+        local leaderstats = player:FindFirstChild("leaderstats")
+        if leaderstats then
+            local lvl = leaderstats:FindFirstChild("Level") or leaderstats:FindFirstChild("Lv") or leaderstats:FindFirstChild("level")
+            if lvl then
+                if lvl:IsA("IntValue") or lvl:IsA("NumberValue") then
+                    level = tonumber(lvl.Value)
+                elseif lvl:IsA("StringValue") then
+                    level = tonumber(lvl.Value)
+                end
+            end
+        end
+    end)
+    if level and level > 0 then return level end
+    
+    -- Method 3: Check Data folder
+    pcall(function()
+        local data = player:FindFirstChild("Data")
+        if data then
+            local lvl = data:FindFirstChild("Level") or data:FindFirstChild("Lv") or data:FindFirstChild("level")
+            if lvl then
+                if lvl:IsA("IntValue") or lvl:IsA("NumberValue") then
+                    level = tonumber(lvl.Value)
+                elseif lvl:IsA("StringValue") then
+                    level = tonumber(lvl.Value)
+                end
+            end
+        end
+    end)
+    if level and level > 0 then return level end
+    
+    -- Method 4: Check PlayerGui for level display
+    pcall(function()
+        local playerGui = player:FindFirstChild("PlayerGui")
+        if playerGui then
+            for _, gui in pairs(playerGui:GetDescendants()) do
+                if gui:IsA("TextLabel") and gui.Name:lower():find("level") then
+                    local text = gui.Text
+                    local num = text:match("%d+")
+                    if num then
+                        level = tonumber(num)
+                    end
+                end
+            end
+        end
+    end)
+    if level and level > 0 then return level end
+    
+    -- Method 5: Use RemoteFunction (Blox Fruits specific)
+    pcall(function()
+        local result = RS.Remotes.CommF_:InvokeServer("GetPlayerLevel", player)
+        if result then
+            level = tonumber(result)
+        end
+    end)
+    
+    return level or 0
+end
+
+-- ══════════════════════════════════════════════
 -- FIND TARGET
 -- ══════════════════════════════════════════════
 local function FindTarget()
     if not HRP then return nil end
-    local best=nil; local bestV=0
-    for _,p in pairs(Players:GetPlayers()) do
-        if p~=lp and p.Team~=lp.Team and not table.find(CFG.SkipList,p.Name) then
-            local c=p.Character; if not c then continue end
-            local root=c:FindFirstChild("HumanoidRootPart")
-            local h=c:FindFirstChild("Humanoid")
-            if root and h and h.Health>0 then
-                local dist=(root.Position-HRP.Position).Magnitude
-                if dist<=9999 then
-                    local v=(p:GetAttribute("Bounty") or 0)
-                    if v>bestV then bestV=v; best=p end
+    local best = nil
+    local bestV = 0
+    local validPlayers = {}
+    
+    -- Tìm tất cả players hợp lệ
+    for _, p in pairs(Players:GetPlayers()) do
+        if p ~= lp and not table.find(CFG.SkipList, p.Name) then
+            local c = p.Character
+            if c then
+                local root = c:FindFirstChild("HumanoidRootPart")
+                local h = c:FindFirstChild("Humanoid")
+                
+                if root and h and h.Health > 0 then
+                    -- Kiểm tra team khác nhau (nếu có team)
+                    local isDifferentTeam = true
+                    if lp.Team and p.Team then
+                        isDifferentTeam = (p.Team ~= lp.Team)
+                    end
+                    
+                    if isDifferentTeam then
+                        -- Kiểm tra level CHÍNH XÁC trong khoảng 2300-2800
+                        local playerLevel = GetPlayerLevel(p)
+                        
+                        -- Chỉ chọn player có level CHÍNH XÁC từ 2300 đến 2800
+                        if playerLevel >= CFG.MinLevel and playerLevel <= CFG.MaxLevel then
+                            local bounty = p:GetAttribute("Bounty") or 0
+                            table.insert(validPlayers, {player = p, level = playerLevel, bounty = bounty})
+                            
+                            if bounty > bestV then
+                                bestV = bounty
+                                best = p
+                            end
+                        end
+                    end
                 end
             end
         end
     end
+    
+    -- Debug: In ra số lượng players hợp lệ
+    if #validPlayers > 0 then
+        print("✅ Found "..#validPlayers.." valid player(s) in level range "..CFG.MinLevel.."-"..CFG.MaxLevel)
+        for _, data in pairs(validPlayers) do
+            print("   → "..data.player.Name.." | Lv."..data.level.." | Bounty: "..data.bounty)
+        end
+    end
+    
     return best
 end
 
@@ -476,13 +581,31 @@ local function SetTarget(p)
     ST.Target=p; ST.Arrived=false
     ST.HuntStart=tick(); ST.PhaseTimer=tick()
     if p then
-        TargetLbl.Text="🎯  "..p.Name
+        local playerLevel = GetPlayerLevel(p)
+        local bounty = p:GetAttribute("Bounty") or 0
+        print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        print("✅ TARGET LOCKED")
+        print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        print("👤 Name: "..p.Name)
+        print("⚔️  Level: "..playerLevel.." (Range: "..CFG.MinLevel.."-"..CFG.MaxLevel..")")
+        print("💰 Bounty: "..bounty)
+        print("🎯 Status: Flying to target at 350 speed...")
+        print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        
+        TargetLbl.Text="🎯  "..p.Name.." (Lv."..playerLevel..")"
         StatusLbl.Text="🚀  Flying to "..p.Name.." (350 speed)..."
         MakeHitbox(p); EquipAny()
         FlyToTarget()  -- Bay ngay lập tức
     else
-        TargetLbl.Text="🎯  Searching..."
-        StatusLbl.Text="🔍  No target"; TimerLbl.Text=""
+        print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        print("⚠️ NO TARGET FOUND")
+        print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        print("🎯 Level range: "..CFG.MinLevel.."-"..CFG.MaxLevel)
+        print("🔍 Searching for valid targets...")
+        print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        
+        TargetLbl.Text="🎯  Searching Lv."..CFG.MinLevel.."-"..CFG.MaxLevel.."..."
+        StatusLbl.Text="🔍  No target in level range"; TimerLbl.Text=""
     end
 end
 
@@ -509,8 +632,56 @@ end)
 -- MAIN LOOP
 -- ══════════════════════════════════════════════
 task.spawn(function()
-    task.wait(0.5)
-    if ST.On then SetTarget(FindTarget()) end
+    task.wait(1)
+    print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+    print("🔍 SWITCH HUB V5 - STARTING TARGET SEARCH")
+    print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+    print("👥 Players in server: "..#Players:GetPlayers())
+    print("🏴‍☠️ Your team: "..(lp.Team and lp.Team.Name or "None"))
+    print("🎯 Target level range: "..CFG.MinLevel.."-"..CFG.MaxLevel.." (Exact match)")
+    print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+    
+    local validCount = 0
+    local invalidCount = 0
+    
+    -- List all players with detailed info
+    for _, p in pairs(Players:GetPlayers()) do
+        if p ~= lp then
+            local bounty = p:GetAttribute("Bounty") or 0
+            local team = p.Team and p.Team.Name or "None"
+            local level = GetPlayerLevel(p)
+            
+            -- Check if in valid range
+            local inRange = (level >= CFG.MinLevel and level <= CFG.MaxLevel)
+            local icon = inRange and "✅" or "❌"
+            
+            if inRange then
+                validCount = validCount + 1
+                print(icon.." "..p.Name.." | Lv."..level.." | Team: "..team.." | Bounty: "..bounty)
+            else
+                invalidCount = invalidCount + 1
+                print(icon.." "..p.Name.." | Lv."..level.." (OUT OF RANGE) | Team: "..team)
+            end
+        end
+    end
+    
+    print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+    print("📊 Valid targets: "..validCount.." | Invalid: "..invalidCount)
+    print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+    
+    if ST.On then 
+        local target = FindTarget()
+        if target then
+            local targetLevel = GetPlayerLevel(target)
+            print("✅ Initial target selected: "..target.Name.." (Lv."..targetLevel..")")
+            print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        else
+            print("⚠️ No valid target found in level range "..CFG.MinLevel.."-"..CFG.MaxLevel.."!")
+            print("💡 Searching for valid targets...")
+            print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        end
+        SetTarget(target)
+    end
 end)
 
 local noTargetTime=0
@@ -522,6 +693,16 @@ task.spawn(function()
             if not HRP then RefreshChar(); return end
             if CheckHP() then GoSafe(); return end
             if ST.InSafe then return end
+            
+            -- Kiểm tra số người trong server
+            local playerCount = #Players:GetPlayers()
+            if playerCount >= 9 then
+                StatusLbl.Text="👥 Server có "..playerCount.." người - Hopping..."
+                TargetLbl.Text="🔄 Tìm server ít người hơn..."
+                task.wait(1)
+                HopServer()
+                return
+            end
 
             -- Không có target
             if not ST.Target or not ST.Target.Character then
@@ -531,9 +712,11 @@ task.spawn(function()
                     noTargetTime=0; SetTarget(t)
                 else
                     noTargetTime+=0.05
-                    TargetLbl.Text="🎯  Searching... ("..math.floor(noTargetTime).."s)"
+                    TargetLbl.Text="🎯  Searching Lv."..CFG.MinLevel.."-"..CFG.MaxLevel.."... ("..math.floor(noTargetTime).."s)"
+                    StatusLbl.Text="🔍  No valid target in level range"
                     TimerLbl.Text=""
                     if noTargetTime>=10 then
+                        print("⏰ 10s timeout - No targets found. Hopping server...")
                         noTargetTime=0; HopServer()
                     end
                 end
@@ -571,7 +754,8 @@ task.spawn(function()
 
             -- Update UI
             local dist=(tRoot.Position-HRP.Position).Magnitude
-            TargetLbl.Text="🎯  "..ST.Target.Name.." | "..math.floor(dist).."m | HP:"..math.floor(tHum.Health)
+            local targetLevel = GetPlayerLevel(ST.Target)
+            TargetLbl.Text="🎯  "..ST.Target.Name.." (Lv."..targetLevel..") | "..math.floor(dist).."m | HP:"..math.floor(tHum.Health)
 
             -- Bay đến / Đánh
             if dist>CFG.AttackDist+2 then
@@ -631,7 +815,7 @@ end)
 
 pcall(function()
     game:GetService("StarterGui"):SetCore("SendNotification",{
-        Title="Switch Hub V5",Text="✅ Loaded! Smooth 350 Speed!",Duration=4
+        Title="Switch Hub V5",Text="✅ Hunting Lv.2300-2800 | 350 Speed",Duration=5
     })
 end)
-print("✅ Switch Hub V5 — Smooth Tween 350 Speed Ready!")
+print("✅ Switch Hub V5 — Targeting Lv.2300-2800 | Smooth 350 Speed Ready!")
