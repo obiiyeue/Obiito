@@ -350,7 +350,7 @@ local function FlyToTarget()
 
                 -- Bay thẳng — bước 25 studs, giữ nguyên Y
                 local flatDir=Vector3.new(tPos.X-myPos.X,0,tPos.Z-myPos.Z).Unit
-                local step=math.min(dist-CFG.FlyDist+0.5, 25)
+                local step=math.min(dist-CFG.FlyDist+0.5, 15)
                 local newPos=Vector3.new(
                     myPos.X+flatDir.X*step,
                     myPos.Y,   -- GIỮ Y
