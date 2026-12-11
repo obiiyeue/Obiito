@@ -1,0 +1,2289 @@
+--========================================================
+-- YMIR | AUTO BOUNTY HUNT V2
+-- Single-scheduler Luau implementation
+--========================================================
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local TeleportService = game:GetService("TeleportService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local Camera = workspace.CurrentCamera
+
+local Env = (type(getgenv) == "function" and getgenv()) or _G
+
+--========================================================
+-- DEFAULT SETTINGS / COMPATIBILITY
+-- Existing getgenv().Setting values are never overwritten.
+--========================================================
+
+local DefaultSettings = {
+    ["Enable"] = true,
+    ["Team"] = "Pirate", -- Pirate, Marines/Marine, Both
+    ["Aim Prediction"] = 0.5,
+    ["Target Time"] = 20,
+
+    ["Target"] = {
+        ["Level Range"] = 150,
+        ["Min Level"] = 1,
+        ["Max Level"] = 2550,
+        ["Min Bounty"] = 0,
+        ["Max Bounty"] = math.huge,
+        ["Max Distance"] = 5000,
+        ["Require Stats"] = true,
+        ["Skip Seconds"] = 45
+    },
+
+    ["Aimbot"] = {
+        ["Enable"] = true,
+        ["Part"] = "HumanoidRootPart",
+        ["Projectile Speed"] = 250,
+        ["Max Distance"] = 1500
+    },
+
+    ["Movement"] = {
+        ["Enable"] = true,
+        ["Speed"] = 180,
+        ["Engage Distance"] = 48
+    },
+
+    ["Weapons"] = {
+        ["Melee"] = {
+            ["Enable"] = true,
+            ["Delay"] = 0.35,
+            ["Skills"] = {
+                ["Z"] = { ["Enable"] = true, ["HoldTime"] = 0.10 },
+                ["X"] = { ["Enable"] = true, ["HoldTime"] = 0.10 },
+                ["C"] = { ["Enable"] = true, ["HoldTime"] = 0.10 }
+            }
+        },
+        ["Blox Fruit"] = {
+            ["Enable"] = true,
+            ["Delay"] = 0.45,
+            ["Skills"] = {
+                ["Z"] = { ["Enable"] = true, ["HoldTime"] = 0.10 },
+                ["X"] = { ["Enable"] = true, ["HoldTime"] = 0.10 },
+                ["C"] = { ["Enable"] = true, ["HoldTime"] = 0.10 },
+                ["V"] = { ["Enable"] = true, ["HoldTime"] = 0.10 },
+                ["F"] = { ["Enable"] = true, ["HoldTime"] = 0.10 }
+            }
+        },
+        ["Gun"] = {
+            ["Enable"] = false,
+            ["Delay"] = 0.50,
+            ["Skills"] = {
+                ["Z"] = { ["Enable"] = true, ["HoldTime"] = 0.05 },
+                ["X"] = { ["Enable"] = true, ["HoldTime"] = 0.05 }
+            }
+        },
+        ["Sword"] = {
+            ["Enable"] = false,
+            ["Delay"] = 0.45,
+            ["Skills"] = {
+                ["Z"] = { ["Enable"] = true, ["HoldTime"] = 0.10 },
+                ["X"] = { ["Enable"] = true, ["HoldTime"] = 0.10 }
+            }
+        }
+    },
+
+    ["Method Click"] = {
+        ["Click Gun"] = true,
+        ["Click Melee"] = true,
+        ["Click Sword"] = true,
+        ["Click Fruit"] = true,
+        ["LowHealth"] = 30,
+        ["Delay Click"] = 0.35
+    },
+
+    ["Method Use Skill"] = {
+        ["Use Random"] = false,
+        ["Use Number"] = true,
+        ["Number Order"] = { "Z", "X", "C", "V", "F" }
+    },
+
+    ["Use random skill if player target low health"] = {
+        ["Enabled"] = true,
+        ["Low Health"] = 30,
+        ["Cooldown"] = 2
+    },
+
+    ["Race V4"] = {
+        ["Enable"] = true,
+        ["Energy Required"] = 1,
+        ["Retry Delay"] = 3
+    },
+
+    ["SafeZone"] = {
+        ["Enable"] = true,
+        ["LowHealth"] = 30,
+        ["MaxHealth"] = 70,
+        ["Teleport Y"] = 4000
+    },
+
+    ["Dodge Skill Player"] = false,
+    ["Spam Dash"] = false,
+    ["Dash Delay"] = 0.35,
+
+    ["Server Hop"] = {
+        ["Auto"] = false,
+        ["No Target Seconds"] = 8,
+        ["Cooldown"] = 30
+    }
+}
+
+local function DeepCopy(value)
+    if type(value) ~= "table" then
+        return value
+    end
+    local copy = {}
+    for key, child in pairs(value) do
+        copy[key] = DeepCopy(child)
+    end
+    return copy
+end
+
+local function MergeMissing(destination, defaults)
+    for key, value in pairs(defaults) do
+        if destination[key] == nil then
+            destination[key] = DeepCopy(value)
+        elseif type(destination[key]) == "table" and type(value) == "table" then
+            MergeMissing(destination[key], value)
+        end
+    end
+end
+
+local Settings = Env.Settings
+if type(Settings) ~= "table" then
+    Settings = Env.Setting
+end
+if type(Settings) ~= "table" then
+    Settings = DeepCopy(DefaultSettings)
+end
+MergeMissing(Settings, DefaultSettings)
+
+-- Keep one externally addressable reference without replacing another
+-- script's Setting table.
+if Env.Setting == nil then
+    Env.Setting = Settings
+end
+if Env.Settings == nil then
+    Env.Settings = Settings
+end
+
+--========================================================
+-- SHARED STATE / UTILITIES
+--========================================================
+
+local Runtime = {
+    Phase = "INITIALIZING",
+    MovementState = "STOPPED",
+    Current = nil,
+    TargetStarted = 0,
+    TargetGeneration = 0,
+    NextScan = 0,
+    NextCombat = 0,
+    NextRace = 0,
+    NextServer = 0,
+    NextUI = 0,
+    NextClick = 0,
+    NextSkill = 0,
+    NextDodge = 0,
+    NextDash = 0,
+    InputBusy = false,
+    SafeZoneActive = false,
+    SafeZonePosition = nil,
+    DodgeUntil = 0,
+    DodgeDirection = nil,
+    LowHealthActive = false,
+    LowHealthTriggered = false,
+    TargetLowHealth = false,
+    TargetLastDamage = 0,
+    UnreachableSince = nil,
+    DeathPending = false,
+    KillCounted = false,
+    LastEligibleCount = 0,
+    NoEligibleSince = nil,
+    LastHopAttempt = 0,
+    WasRunning = false,
+    CharacterReady = false,
+    Session = {
+        Start = os.clock(),
+        BaselineBounty = nil,
+        LastBounty = nil,
+        Earned = 0,
+        Kills = 0,
+        TotalBounty = nil
+    },
+    NextSkillAt = {},
+    Skips = {},
+    Actions = {},
+    Connections = {},
+    Logged = {}
+}
+
+local function Log(message)
+    print("[Ymir] " .. tostring(message))
+end
+
+local function LogOnce(key, message)
+    local now = os.clock()
+    if not Runtime.Logged[key] or now - Runtime.Logged[key] > 20 then
+        Runtime.Logged[key] = now
+        warn("[Ymir] " .. tostring(message))
+    end
+end
+
+local function SafeCall(name, callback, ...)
+    local ok, result = pcall(callback, ...)
+    if not ok then
+        LogOnce(name .. "_error", name .. ": " .. tostring(result))
+        return nil
+    end
+    return result
+end
+
+local function IsFiniteNumber(value)
+    return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
+end
+
+local function Number(value, default, minimum, maximum)
+    if not IsFiniteNumber(value) then
+        return default
+    end
+    if minimum ~= nil then
+        value = math.max(minimum, value)
+    end
+    if maximum ~= nil then
+        value = math.min(maximum, value)
+    end
+    return value
+end
+
+local function Bool(value, default)
+    if type(value) == "boolean" then
+        return value
+    end
+    return default == true
+end
+
+local function FormatNumber(value)
+    if not IsFiniteNumber(value) then
+        return "—"
+    end
+    local text = tostring(math.floor(value))
+    local formatted = text:reverse():gsub("(%d%d%d)", "%1,"):reverse()
+    return formatted
+end
+
+local function GetHumanoidRoot(character)
+    if not character then
+        return nil, nil
+    end
+    return character:FindFirstChild("HumanoidRootPart"), character:FindFirstChildOfClass("Humanoid")
+end
+
+local function AliveCharacter()
+    local character = LocalPlayer.Character
+    local root, humanoid = GetHumanoidRoot(character)
+    if root and humanoid and humanoid.Health > 0 then
+        return character, root, humanoid
+    end
+    return nil, nil, nil
+end
+
+--========================================================
+-- SETTINGS MANAGER
+--========================================================
+
+local SettingsManager = {}
+
+function SettingsManager.Get()
+    local current = Env.Settings
+    if type(current) ~= "table" then
+        current = Env.Setting
+    end
+    if type(current) == "table" then
+        return current
+    end
+    return Settings
+end
+
+function SettingsManager.Path(path, default)
+    local value = SettingsManager.Get()
+    for _, key in ipairs(path) do
+        if type(value) ~= "table" then
+            return default
+        end
+        value = value[key]
+    end
+    if value == nil then
+        return default
+    end
+    return value
+end
+
+function SettingsManager.IsEnabled()
+    local enabled = SettingsManager.Path({ "Enable" }, nil)
+    if enabled == nil then
+        enabled = SettingsManager.Path({ "Auto Bounty" }, true)
+    end
+    return Bool(enabled, true)
+end
+
+function SettingsManager.GetTeamMode()
+    local raw = SettingsManager.Path({ "Team" }, "Pirate")
+    if type(raw) ~= "string" then
+        return "Pirate"
+    end
+    local value = raw:lower()
+    if value == "pirate" or value == "pirates" then
+        return "Pirate"
+    elseif value == "marine" or value == "marines" then
+        return "Marine"
+    elseif value == "both" or value == "all" then
+        return "Both"
+    end
+    return "Pirate"
+end
+
+function SettingsManager.GetWeaponGroup(group)
+    local settings = SettingsManager.Get()
+    local direct = settings[group]
+    if type(direct) == "table" then
+        return direct
+    end
+    local weapons = settings["Weapons"]
+    if type(weapons) == "table" and type(weapons[group]) == "table" then
+        return weapons[group]
+    end
+    return {}
+end
+
+function SettingsManager.IsWeaponEnabled(group)
+    return Bool(SettingsManager.GetWeaponGroup(group)["Enable"], false)
+end
+
+function SettingsManager.IsClickEnabled(group)
+    local key = "Click " .. (group == "Blox Fruit" and "Fruit" or group)
+    local value = SettingsManager.Path({ "Method Click", key }, nil)
+    if value == nil then
+        value = SettingsManager.Path({ "Click", key }, true)
+    end
+    return Bool(value, true)
+end
+
+function SettingsManager.GetClickDelay()
+    return Number(SettingsManager.Path({ "Method Click", "Delay Click" }, 0.35), 0.35, 0.05, 5)
+end
+
+function SettingsManager.GetClickLowHealth()
+    return Number(SettingsManager.Path({ "Method Click", "LowHealth" }, 30), 30, 0, 100)
+end
+
+local SkillKeys = {
+    ["Melee"] = { "Z", "X", "C" },
+    ["Blox Fruit"] = { "Z", "X", "C", "V", "F" },
+    ["Gun"] = { "Z", "X" },
+    ["Sword"] = { "Z", "X" }
+}
+
+function SettingsManager.GetSkillConfig(group, key)
+    local weapon = SettingsManager.GetWeaponGroup(group)
+    local skills = weapon["Skills"]
+    if type(skills) == "table" and skills[key] ~= nil then
+        return skills[key]
+    end
+    return weapon[key]
+end
+
+function SettingsManager.IsSkillEnabled(group, key)
+    local config = SettingsManager.GetSkillConfig(group, key)
+    if type(config) == "boolean" then
+        return config
+    end
+    if type(config) ~= "table" then
+        return false
+    end
+    if config["Enabled"] ~= nil then
+        return Bool(config["Enabled"], false)
+    end
+    if config["Enable"] ~= nil then
+        return Bool(config["Enable"], false)
+    end
+    if config["Disable"] ~= nil then
+        return not Bool(config["Disable"], false)
+    end
+    return false
+end
+
+function SettingsManager.GetSkillHold(group, key)
+    local config = SettingsManager.GetSkillConfig(group, key)
+    local hold = type(config) == "table" and config["HoldTime"] or nil
+    return Number(hold, 0.08, 0, 2)
+end
+
+function SettingsManager.GetSkillCooldown(group, key)
+    local config = SettingsManager.GetSkillConfig(group, key)
+    local cooldown = type(config) == "table" and (config["Cooldown"] or config["Delay"]) or nil
+    if not IsFiniteNumber(cooldown) then
+        cooldown = SettingsManager.GetWeaponGroup(group)["Delay"]
+    end
+    return Number(cooldown, 0.4, 0.05, 30)
+end
+
+function SettingsManager.GetSkillMode()
+    local random = Bool(SettingsManager.Path({ "Method Use Skill", "Use Random" }, false), false)
+    local numbered = Bool(SettingsManager.Path({ "Method Use Skill", "Use Number" }, false), false)
+    if random and numbered then
+        return "Conflict"
+    elseif random then
+        return "Random"
+    elseif numbered then
+        return "Number"
+    end
+    return "None"
+end
+
+function SettingsManager.GetNumberOrder()
+    local raw = SettingsManager.Path({ "Method Use Skill", "Number Order" }, nil)
+    if type(raw) == "string" then
+        local result = {}
+        for key in raw:gmatch("[ZXCVF]") do
+            table.insert(result, key)
+        end
+        if #result > 0 then
+            return result
+        end
+    end
+    if type(raw) == "table" then
+        local result = {}
+        for _, key in ipairs(raw) do
+            if type(key) == "string" then
+                table.insert(result, key:upper())
+            end
+        end
+        if #result > 0 then
+            return result
+        end
+    end
+    return { "Z", "X", "C", "V", "F" }
+end
+
+function SettingsManager.GetPrediction()
+    return Number(SettingsManager.Path({ "Aim Prediction" }, 0.5), 0.5, 0, 2)
+end
+
+function SettingsManager.GetTargetTime()
+    return Number(SettingsManager.Path({ "Target Time" }, 20), 20, 1, 3600)
+end
+
+function SettingsManager.GetLowHealthRandomEnabled()
+    return Bool(SettingsManager.Path({ "Use random skill if player target low health", "Enabled" }, false), false)
+end
+
+function SettingsManager.GetLowHealthRandomThreshold()
+    return Number(SettingsManager.Path({ "Use random skill if player target low health", "Low Health" }, 30), 30, 0, 100)
+end
+
+function SettingsManager.GetLowHealthRandomCooldown()
+    return Number(SettingsManager.Path({ "Use random skill if player target low health", "Cooldown" }, 2), 2, 0.2, 60)
+end
+
+-- Settings and _G.AutoRaceV4 share one effective state. A later external
+-- change to either one is treated as a new explicit user action.
+function SettingsManager.SyncRaceV4()
+    local configured = Bool(SettingsManager.Path({ "Race V4", "Enable" }, true), true)
+    local globalValue = Env.AutoRaceV4
+    if _G.AutoRaceV4 ~= nil and _G.AutoRaceV4 ~= Runtime.RaceGlobalMirror then
+        globalValue = _G.AutoRaceV4
+    end
+    if globalValue == nil then
+        Env.AutoRaceV4 = configured
+        _G.AutoRaceV4 = configured
+        Runtime.RaceGlobalMirror = configured
+        return configured
+    end
+
+    if Runtime.RaceGlobalMirror ~= nil and globalValue ~= Runtime.RaceGlobalMirror then
+        configured = Bool(globalValue, false)
+        local settings = SettingsManager.Get()
+        if type(settings["Race V4"]) ~= "table" then
+            settings["Race V4"] = {}
+        end
+        settings["Race V4"]["Enable"] = configured
+    end
+
+    Env.AutoRaceV4 = configured
+    _G.AutoRaceV4 = configured
+    Runtime.RaceGlobalMirror = configured
+    return configured
+end
+
+function SettingsManager.SetRaceV4(enabled)
+    enabled = Bool(enabled, false)
+    local settings = SettingsManager.Get()
+    if type(settings["Race V4"]) ~= "table" then
+        settings["Race V4"] = {}
+    end
+    settings["Race V4"]["Enable"] = enabled
+    Env.AutoRaceV4 = enabled
+    _G.AutoRaceV4 = enabled
+    Runtime.RaceGlobalMirror = enabled
+    Runtime.NextRace = 0
+end
+
+function SettingsManager.GetSafeZoneConfig()
+    local low = Number(SettingsManager.Path({ "SafeZone", "LowHealth" }, 30), 30, 0, 100)
+    local high = Number(SettingsManager.Path({ "SafeZone", "MaxHealth" }, 70), 70, 0, 100)
+    local y = Number(SettingsManager.Path({ "SafeZone", "Teleport Y" }, 4000), 4000, -100000, 1000000)
+    return Bool(SettingsManager.Path({ "SafeZone", "Enable" }, false), false), low, high, y
+end
+
+--========================================================
+-- PLAYER DETECTOR / TEAM DETECTOR
+--========================================================
+
+local PlayerDetector = {}
+
+local function ReadObjectValue(object, names)
+    if not object then
+        return nil
+    end
+    for _, name in ipairs(names) do
+        local child = object:FindFirstChild(name)
+        if child and child.Value ~= nil then
+            return child.Value
+        end
+    end
+    return nil
+end
+
+local function NormalizeTeam(value)
+    if type(value) ~= "string" then
+        return "Unknown"
+    end
+    local team = value:lower()
+    if team == "pirate" or team == "pirates" then
+        return "Pirate"
+    elseif team == "marine" or team == "marines" then
+        return "Marine"
+    end
+    return "Unknown"
+end
+
+function PlayerDetector.GetData(player)
+    return player:FindFirstChild("Data")
+end
+
+function PlayerDetector.GetLevel(player)
+    local stats = player:FindFirstChild("leaderstats")
+    local value = ReadObjectValue(stats, { "Level" })
+    if value == nil then
+        value = ReadObjectValue(PlayerDetector.GetData(player), { "Level" })
+    end
+    return IsFiniteNumber(value) and value or nil
+end
+
+function PlayerDetector.GetBounty(player)
+    local stats = player:FindFirstChild("leaderstats")
+    local value = ReadObjectValue(stats, { "Bounty", "Bounty/Honor", "Honor" })
+    if value == nil then
+        value = ReadObjectValue(PlayerDetector.GetData(player), { "Bounty", "Bounty/Honor", "Honor" })
+    end
+    return IsFiniteNumber(value) and value or nil
+end
+
+function PlayerDetector.GetTeam(player)
+    -- Never derive Team from Name or DisplayName.
+    if player.Team then
+        local team = NormalizeTeam(player.Team.Name)
+        if team ~= "Unknown" then
+            return team
+        end
+    end
+    return NormalizeTeam(ReadObjectValue(PlayerDetector.GetData(player), { "Team" }))
+end
+
+local SeaPlaceIds = {
+    [2753915549] = 1,
+    [85211729168715] = 1,
+    [4442272183] = 2,
+    [79091703265657] = 2,
+    [7449423635] = 3,
+    [100117331123089] = 3
+}
+
+function PlayerDetector.GetSea()
+    local placeSea = SeaPlaceIds[game.PlaceId]
+    if placeSea then
+        return placeSea
+    end
+    local value = ReadObjectValue(PlayerDetector.GetData(LocalPlayer), { "Sea", "World" })
+    if type(value) == "number" and IsFiniteNumber(value) then
+        return math.floor(value)
+    end
+    return nil
+end
+
+function PlayerDetector.GetFruitName()
+    local value = ReadObjectValue(PlayerDetector.GetData(LocalPlayer), { "DevilFruit", "Devil Fruit", "Fruit" })
+    if type(value) == "string" and value ~= "" and value:lower() ~= "none" then
+        return value
+    end
+    return nil
+end
+
+function PlayerDetector.GetSnapshot(player, now)
+    if not player or player.Parent ~= Players then
+        return nil
+    end
+
+    local character = player.Character
+    local root, humanoid = GetHumanoidRoot(character)
+    if not root or not humanoid or humanoid.Health <= 0 then
+        return nil
+    end
+
+    local localRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    local distance = nil
+    if localRoot then
+        distance = (root.Position - localRoot.Position).Magnitude
+    end
+
+    local health = humanoid.Health
+    local maxHealth = humanoid.MaxHealth
+    local healthPercent = maxHealth > 0 and math.clamp(health / maxHealth * 100, 0, 100) or 0
+    local velocity = root.AssemblyLinearVelocity
+    local speed = velocity.Magnitude
+
+    local previous = Runtime.PreviousTargetHealth
+    if previous and previous.UserId == player.UserId and health < previous.Health - math.max(0.5, maxHealth * 0.002) then
+        Runtime.TargetLastDamage = now or os.clock()
+    end
+    local combat = (now or os.clock()) - (Runtime.TargetLastDamage or 0) < 3
+        or (previous and previous.UserId == player.UserId
+            and (now or os.clock()) - previous.Time < 2 and speed > 16)
+
+    return {
+        Player = player,
+        Username = player.Name,
+        DisplayName = player.DisplayName,
+        UserId = player.UserId,
+        Character = character,
+        Root = root,
+        Humanoid = humanoid,
+        Level = PlayerDetector.GetLevel(player),
+        Team = PlayerDetector.GetTeam(player),
+        Bounty = PlayerDetector.GetBounty(player),
+        Health = health,
+        MaxHealth = maxHealth,
+        HealthPercent = healthPercent,
+        Distance = distance,
+        Velocity = velocity,
+        Speed = speed,
+        Active = speed > 4,
+        Combat = combat,
+        Reachable = distance == nil or distance <= Number(SettingsManager.Path({ "Target", "Max Distance" }, 5000), 5000, 1, 1000000),
+        Sea = PlayerDetector.GetSea(),
+        SampleTime = now or os.clock()
+    }
+end
+
+function PlayerDetector.IsValid(snapshot)
+    if not snapshot or not snapshot.Player or snapshot.Player.Parent ~= Players then
+        return false, "left"
+    end
+    if snapshot.Player.Character ~= snapshot.Character then
+        return false, "respawned"
+    end
+    local root = snapshot.Root
+    local humanoid = snapshot.Humanoid
+    if not root or not root.Parent or not humanoid or not humanoid.Parent then
+        return false, "invalid"
+    end
+    if humanoid.Health <= 0 then
+        return false, "dead"
+    end
+    return true
+end
+
+--========================================================
+-- TARGET MANAGER
+--========================================================
+
+local TargetManager = {}
+TargetManager.TeamDetector = { Normalize = NormalizeTeam }
+
+local function DisconnectTargetDeath()
+    if Runtime.TargetDeathConnection then
+        pcall(function()
+            Runtime.TargetDeathConnection:Disconnect()
+        end)
+        Runtime.TargetDeathConnection = nil
+    end
+end
+
+function TargetManager.Clear(reason, completed)
+    local wasCurrent = Runtime.Current ~= nil
+    if wasCurrent and reason == "dead" and not Runtime.KillCounted then
+        Runtime.Session.Kills = Runtime.Session.Kills + 1
+        Runtime.KillCounted = true
+    end
+
+    DisconnectTargetDeath()
+    Runtime.TargetGeneration = Runtime.TargetGeneration + 1
+    Runtime.Current = nil
+    Runtime.DeathPending = false
+    Runtime.LowHealthActive = false
+    Runtime.PreviousTargetHealth = nil
+    Runtime.TargetLastDamage = 0
+    Runtime.TargetLowHealth = false
+    Runtime.UnreachableSince = nil
+    Runtime.DodgeDirection = nil
+    Runtime.DodgeUntil = 0
+
+    if wasCurrent then
+        if completed then
+            Runtime.Phase = "COMPLETED"
+        else
+            Runtime.Phase = "NEXT_TARGET"
+        end
+    end
+
+    Runtime.NextScan = os.clock() + 0.20
+    Runtime.MovementState = "STOPPED"
+end
+
+function TargetManager.Skip()
+    local current = Runtime.Current
+    if current then
+        local seconds = Number(SettingsManager.Path({ "Target", "Skip Seconds" }, 45), 45, 1, 600)
+        Runtime.Skips[current.UserId] = os.clock() + seconds
+    end
+    TargetManager.Clear("skipped", false)
+    Runtime.Phase = "NEXT_TARGET"
+end
+
+function TargetManager.OnPlayerRemoving(player)
+    local current = Runtime.Current
+    if current and current.Player == player then
+        TargetManager.Clear("left", false)
+        Runtime.Phase = "SCANNING"
+    end
+end
+
+function TargetManager.IsSkipped(player, now)
+    local untilTime = Runtime.Skips[player.UserId]
+    if not untilTime then
+        return false
+    end
+    if now >= untilTime then
+        Runtime.Skips[player.UserId] = nil
+        return false
+    end
+    return true
+end
+
+function TargetManager.TeamAllowed(team)
+    local mode = SettingsManager.GetTeamMode()
+    if team ~= "Pirate" and team ~= "Marine" then
+        return false
+    end
+    if mode == "Both" then
+        return true
+    end
+    return team == mode
+end
+
+function TargetManager.GetLevelBounds()
+    local localLevel = PlayerDetector.GetLevel(LocalPlayer)
+    local settings = SettingsManager.Get()
+    local target = settings["Target"] or {}
+    local range = Number(target["Level Range"], 150, 0, 10000)
+    local absoluteMin = Number(target["Min Level"], 1, 1, 100000)
+    local absoluteMax = Number(target["Max Level"], 2550, 1, 1000000)
+
+    if not localLevel then
+        return absoluteMin, absoluteMax
+    end
+
+    local minimum = math.max(absoluteMin, localLevel - range)
+    local maximum = math.min(absoluteMax, localLevel + range)
+    return minimum, maximum
+end
+
+function TargetManager.GetBountyBounds()
+    local hunt = SettingsManager.Path({ "Hunt" }, nil)
+    local target = SettingsManager.Path({ "Target" }, {})
+    local minimum = 0
+    local maximum = math.huge
+    if type(hunt) == "table" then
+        minimum = Number(hunt["Min"] or 0, 0, 0)
+        maximum = Number(hunt["Max"] or math.huge, math.huge, 0)
+    elseif type(target) == "table" then
+        minimum = Number(target["Min Bounty"] or 0, 0, 0)
+        maximum = Number(target["Max Bounty"] or math.huge, math.huge, 0)
+    end
+    return minimum, maximum
+end
+
+function TargetManager.IsEligible(snapshot, now)
+    if not snapshot or not TargetManager.TeamAllowed(snapshot.Team) then
+        return false
+    end
+    if TargetManager.IsSkipped(snapshot.Player, now) then
+        return false
+    end
+    if not snapshot.Reachable then
+        return false
+    end
+
+    local requireStats = Bool(SettingsManager.Path({ "Target", "Require Stats" }, true), true)
+    if requireStats and (not snapshot.Level or snapshot.Bounty == nil) then
+        return false
+    end
+
+    local minimumLevel, maximumLevel = TargetManager.GetLevelBounds()
+    if snapshot.Level and (snapshot.Level < minimumLevel or snapshot.Level > maximumLevel) then
+        return false
+    end
+
+    local minimumBounty, maximumBounty = TargetManager.GetBountyBounds()
+    if snapshot.Bounty and (snapshot.Bounty < minimumBounty or snapshot.Bounty > maximumBounty) then
+        return false
+    end
+
+    return true
+end
+
+function TargetManager.Score(snapshot)
+    local localLevel = PlayerDetector.GetLevel(LocalPlayer) or snapshot.Level or 1
+    local range = math.max(1, Number(SettingsManager.Path({ "Target", "Level Range" }, 150), 150, 1, 10000))
+    local levelDifference = math.abs((snapshot.Level or localLevel) - localLevel)
+    local levelScore = 1000 * (1 - math.clamp(levelDifference / range, 0, 1))
+    local bountyScore = math.min(350, (snapshot.Bounty or 0) / 100000)
+    local activityScore = snapshot.Active and 60 or 0
+    local combatScore = snapshot.Combat and 25 or 0
+    local distanceScore = -math.min(100, (snapshot.Distance or 0) / 50)
+    return levelScore + bountyScore + activityScore + combatScore + distanceScore
+end
+
+function TargetManager.Scan(now)
+    local best = nil
+    local bestScore = -math.huge
+    local eligible = 0
+
+    Runtime.Phase = "FILTERING"
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer then
+            local snapshot = PlayerDetector.GetSnapshot(player, now)
+            if TargetManager.IsEligible(snapshot, now) then
+                eligible = eligible + 1
+                local score = TargetManager.Score(snapshot)
+                if score > bestScore then
+                    best = snapshot
+                    bestScore = score
+                end
+            end
+        end
+    end
+
+    Runtime.LastEligibleCount = eligible
+    if not Runtime.NoEligibleSince and eligible == 0 then
+        Runtime.NoEligibleSince = now
+    elseif eligible > 0 then
+        Runtime.NoEligibleSince = nil
+    end
+
+    Runtime.Phase = "SELECTING"
+    if best then
+        Runtime.Current = best
+        Runtime.TargetStarted = now
+        Runtime.TargetGeneration = Runtime.TargetGeneration + 1
+        Runtime.KillCounted = false
+        Runtime.LowHealthTriggered = false
+        Runtime.LowHealthActive = false
+        Runtime.TargetLowHealth = false
+        Runtime.TargetLastDamage = 0
+        Runtime.PreviousTargetHealth = {
+            UserId = best.UserId,
+            Health = best.Health,
+            Time = now
+        }
+        Runtime.Phase = "TRACKING"
+        Runtime.MovementState = "TRACKING"
+        Runtime.NextScan = now + 0.25
+
+        pcall(function()
+            Runtime.TargetDeathConnection = best.Humanoid.Died:Connect(function()
+                local current = Runtime.Current
+                if current and current.Player == best.Player and current.Character == best.Character then
+                    Runtime.DeathPending = true
+                    if not Runtime.KillCounted then
+                        Runtime.KillCounted = true
+                        Runtime.Session.Kills = Runtime.Session.Kills + 1
+                    end
+                end
+            end)
+        end)
+    else
+        Runtime.Phase = "SCANNING"
+    end
+end
+
+function TargetManager.Refresh(now)
+    local current = Runtime.Current
+    if not current then
+        return nil
+    end
+
+    local valid, reason = PlayerDetector.IsValid(current)
+    if not valid then
+        TargetManager.Clear(reason, reason == "dead")
+        return nil
+    end
+    if Runtime.DeathPending then
+        TargetManager.Clear("dead", true)
+        return nil
+    end
+
+    local refreshed = PlayerDetector.GetSnapshot(current.Player, now)
+    if not refreshed then
+        TargetManager.Clear("dead", true)
+        return nil
+    end
+    refreshed.Level = refreshed.Level or current.Level
+    refreshed.Bounty = refreshed.Bounty or current.Bounty
+
+    if not refreshed.Reachable then
+        Runtime.UnreachableSince = Runtime.UnreachableSince or now
+        if now - Runtime.UnreachableSince < 2 then
+            Runtime.Current = refreshed
+            return refreshed
+        end
+        TargetManager.Clear("unreachable", false)
+        return nil
+    end
+    Runtime.UnreachableSince = nil
+
+    if not TargetManager.IsEligible(refreshed, now) then
+        TargetManager.Clear("filtered", false)
+        return nil
+    end
+
+    Runtime.Current = refreshed
+
+    local health = refreshed.HealthPercent
+    Runtime.TargetLowHealth = health <= SettingsManager.GetClickLowHealth()
+    Runtime.PreviousTargetHealth = { UserId = refreshed.UserId, Health = refreshed.Health, Time = now }
+
+    local targetTime = SettingsManager.GetTargetTime()
+    if now - Runtime.TargetStarted >= targetTime and not Runtime.SafeZoneActive and not Runtime.InputBusy then
+        local seconds = Number(SettingsManager.Path({ "Target", "Skip Seconds" }, 45), 45, 1, 600)
+        Runtime.Skips[refreshed.UserId] = now + seconds
+        TargetManager.Clear("expired", true)
+        return nil
+    end
+    return refreshed
+end
+
+function TargetManager.GetAimSnapshot()
+    return Runtime.Current
+end
+
+--========================================================
+-- AIM MANAGER
+--========================================================
+
+local AimManager = {}
+local AimSamples = {}
+local AimTargetKey = nil
+
+function AimManager.Clear()
+    AimSamples = {}
+    AimTargetKey = nil
+end
+
+function AimManager.AddSample(snapshot, now)
+    if not snapshot or not snapshot.Root then
+        return
+    end
+    local key = tostring(snapshot.UserId) .. ":" .. tostring(Runtime.TargetGeneration)
+    if AimTargetKey ~= key then
+        AimSamples = {}
+        AimTargetKey = key
+    end
+
+    table.insert(AimSamples, {
+        Time = now,
+        Position = snapshot.Root.Position,
+        Velocity = snapshot.Root.AssemblyLinearVelocity,
+        HumanoidState = snapshot.Humanoid and snapshot.Humanoid:GetState()
+    })
+    while #AimSamples > 12 do
+        table.remove(AimSamples, 1)
+    end
+    while #AimSamples > 0 and now - AimSamples[1].Time > 0.35 do
+        table.remove(AimSamples, 1)
+    end
+end
+
+function AimManager.GetPrediction(snapshot)
+    if not snapshot or not snapshot.Root or #AimSamples < 2 then
+        return snapshot and snapshot.Root.Position or nil
+    end
+
+    local first = AimSamples[1]
+    local last = AimSamples[#AimSamples]
+    local sampleAge = last.Time - first.Time
+    if sampleAge <= 0 or os.clock() - last.Time > 0.35 then
+        return snapshot.Root.Position
+    end
+
+    local velocity = (last.Position - first.Position) / sampleAge
+    local speed = velocity.Magnitude
+    if speed < 2 then
+        return snapshot.Root.Position
+    end
+
+    local base = SettingsManager.GetPrediction()
+    local movementScale = math.clamp(speed / 45, 0.25, 1.25)
+    local factor = base * movementScale
+    local airborne = last.HumanoidState == Enum.HumanoidStateType.Freefall
+        or last.HumanoidState == Enum.HumanoidStateType.Jumping
+        or math.abs(last.Velocity.Y) > 8
+    if airborne then
+        factor = factor * 0.72
+    end
+
+    local localRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    local distance = localRoot and (localRoot.Position - snapshot.Root.Position).Magnitude or 0
+    local projectileSpeed = math.max(1, Number(SettingsManager.Path({ "Aimbot", "Projectile Speed" }, 250), 250, 1, 10000))
+    local travelTime = distance / projectileSpeed
+    return snapshot.Root.Position + velocity * (factor * travelTime)
+end
+
+function AimManager.GetAimPart(snapshot)
+    if not snapshot or not snapshot.Character then
+        return nil
+    end
+    local wanted = SettingsManager.Path({ "Aimbot", "Part" }, "HumanoidRootPart")
+    local part = snapshot.Character:FindFirstChild(wanted)
+    if not part then
+        part = snapshot.Root or snapshot.Character:FindFirstChild("Head")
+    end
+    return part
+end
+
+function AimManager.UpdateCamera(snapshot, now)
+    local enabled = Bool(SettingsManager.Path({ "Aimbot", "Enable" }, false), false)
+    if not enabled or not snapshot then
+        return
+    end
+    local distance = snapshot.Distance or 0
+    if distance > Number(SettingsManager.Path({ "Aimbot", "Max Distance" }, 1500), 1500, 1, 100000) then
+        return
+    end
+    local predicted = AimManager.GetPrediction(snapshot)
+    if predicted then
+        Camera = workspace.CurrentCamera
+        Camera.CFrame = CFrame.lookAt(Camera.CFrame.Position, predicted)
+    end
+end
+
+function AimManager.ApplySkillAim(snapshot)
+    if not snapshot then
+        return false
+    end
+    local predicted = AimManager.GetPrediction(snapshot)
+    if not predicted then
+        return false
+    end
+    Camera = workspace.CurrentCamera
+    Camera.CFrame = CFrame.lookAt(Camera.CFrame.Position, predicted)
+    return true
+end
+
+--========================================================
+-- MOVEMENT MANAGER
+--========================================================
+
+local MovementManager = {}
+
+function MovementManager.Stop()
+    local _, root, _ = AliveCharacter()
+    if root then
+        root.AssemblyLinearVelocity = Vector3.zero
+    end
+    if Runtime.MovementState ~= "SEARCHING" and Runtime.MovementState ~= "RECOVERING" then
+        Runtime.MovementState = "STOPPED"
+    end
+end
+
+function MovementManager.RequestDodge(snapshot, now)
+    local _, root = AliveCharacter()
+    if not snapshot or not snapshot.Root or not root then
+        return
+    end
+    local away = root.Position - snapshot.Root.Position
+    away = Vector3.new(away.X, 0, away.Z)
+    if away.Magnitude < 1 then
+        away = root.CFrame.LookVector * -1
+    end
+    local side = away.Unit:Cross(Vector3.new(0, 1, 0))
+    Runtime.DodgeDirection = (away.Unit + side * (math.random() > 0.5 and 0.7 or -0.7)).Unit
+    Runtime.DodgeUntil = now + 0.35
+end
+
+function MovementManager.Update(dt, snapshot, now)
+    local enabled = Bool(SettingsManager.Path({ "Movement", "Enable" }, true), true)
+    if not enabled then
+        Runtime.MovementState = "STOPPED"
+        return
+    end
+
+    local character, root, humanoid = AliveCharacter()
+    if not character or not root or not humanoid then
+        Runtime.MovementState = "RECOVERING"
+        return
+    end
+
+    if Runtime.SafeZoneActive then
+        Runtime.MovementState = "RECOVERING"
+        local y = Number(SettingsManager.Path({ "SafeZone", "Teleport Y" }, 4000), 4000, -100000, 1000000)
+        local destination = Runtime.SafeZonePosition or Vector3.new(root.Position.X, y, root.Position.Z)
+        Runtime.SafeZonePosition = destination
+        if (root.Position - destination).Magnitude > 5 then
+            root.CFrame = CFrame.new(destination)
+            root.AssemblyLinearVelocity = Vector3.zero
+        end
+        return
+    end
+
+    if not snapshot or not snapshot.Root then
+        Runtime.MovementState = "SEARCHING"
+        return
+    end
+
+    local distance = (snapshot.Root.Position - root.Position).Magnitude
+    local engage = Number(SettingsManager.Path({ "Movement", "Engage Distance" }, 48), 48, 5, 500)
+
+    if now < Runtime.DodgeUntil and Runtime.DodgeDirection then
+        Runtime.MovementState = "MOVING"
+        local speed = Number(SettingsManager.Path({ "Movement", "Speed" }, 180), 180, 20, 1000) * 1.4
+        local step = math.min(speed * dt, 8)
+        root.CFrame = CFrame.lookAt(root.Position + Runtime.DodgeDirection * step, snapshot.Root.Position)
+        root.AssemblyLinearVelocity = Vector3.zero
+        return
+    end
+
+    if distance <= engage then
+        Runtime.MovementState = "ENGAGING"
+        root.AssemblyLinearVelocity = Vector3.zero
+        return
+    end
+
+    if now - Runtime.TargetStarted < 0.20 then
+        Runtime.MovementState = "TRACKING"
+        return
+    end
+
+    Runtime.MovementState = "MOVING"
+    local direction = snapshot.Root.Position - root.Position
+    if direction.Magnitude < 0.01 then
+        return
+    end
+    local speed = Number(SettingsManager.Path({ "Movement", "Speed" }, 180), 180, 20, 1000)
+    local step = math.min(direction.Magnitude, speed * dt)
+    local destination = root.Position + direction.Unit * step
+    root.CFrame = CFrame.lookAt(destination, snapshot.Root.Position)
+    root.AssemblyLinearVelocity = Vector3.zero
+end
+
+--========================================================
+-- SAFE ZONE MANAGER
+--========================================================
+
+local SafeZoneManager = {}
+
+function SafeZoneManager.Stop()
+    Runtime.SafeZoneActive = false
+    Runtime.SafeZonePosition = nil
+end
+
+function SafeZoneManager.Update(now)
+    local enabled, low, high, y = SettingsManager.GetSafeZoneConfig()
+    if not enabled then
+        if Runtime.SafeZoneActive then
+            SafeZoneManager.Stop()
+        end
+        return false
+    end
+    if high <= low then
+        if Runtime.SafeZoneActive then
+            SafeZoneManager.Stop()
+        end
+        LogOnce("safezone_thresholds", "SafeZone: MaxHealth must be greater than LowHealth; escape is disabled.")
+        return false
+    end
+
+    local _, _, humanoid = AliveCharacter()
+    if not humanoid then
+        return Runtime.SafeZoneActive
+    end
+
+    local health = humanoid.MaxHealth > 0 and humanoid.Health / humanoid.MaxHealth * 100 or 100
+    if health <= low and not Runtime.SafeZoneActive then
+        local _, root = AliveCharacter()
+        if root then
+            Runtime.SafeZoneActive = true
+            Runtime.SafeZonePosition = Vector3.new(root.Position.X, y, root.Position.Z)
+            Runtime.MovementState = "RECOVERING"
+            Runtime.Phase = "MONITORING"
+            Runtime.NextClick = now + 0.5
+            Runtime.NextSkill = now + 0.5
+        end
+    elseif Runtime.SafeZoneActive and health >= high then
+        SafeZoneManager.Stop()
+        Runtime.Phase = "TRACKING"
+    end
+    return Runtime.SafeZoneActive
+end
+
+--========================================================
+-- INPUT / WEAPON MANAGER / SKILL MANAGER
+--========================================================
+
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local VirtualUser = game:GetService("VirtualUser")
+
+local Input = {}
+
+function Input.ReleaseAll()
+    pcall(function()
+        VirtualInputManager:SendKeyEvent(false, "Z", false, game)
+        VirtualInputManager:SendKeyEvent(false, "X", false, game)
+        VirtualInputManager:SendKeyEvent(false, "C", false, game)
+        VirtualInputManager:SendKeyEvent(false, "V", false, game)
+        VirtualInputManager:SendKeyEvent(false, "F", false, game)
+        VirtualInputManager:SendKeyEvent(false, "Y", false, game)
+        VirtualUser:Button1Up(Vector2.new(0, 0))
+    end)
+    Runtime.InputBusy = false
+end
+
+function Input.HoldKey(key, holdTime)
+    if Runtime.InputBusy then
+        return false
+    end
+    Runtime.InputBusy = true
+    task.spawn(function()
+        local ok = pcall(function()
+            VirtualInputManager:SendKeyEvent(true, key, false, game)
+            task.wait(math.max(0, holdTime))
+        end)
+        pcall(function()
+            VirtualInputManager:SendKeyEvent(false, key, false, game)
+        end)
+        Runtime.InputBusy = false
+        if not ok then
+            LogOnce("input_" .. key, "Unable to send skill key " .. key)
+        end
+    end)
+    return true
+end
+
+function Input.Click()
+    if Runtime.InputBusy then
+        return false
+    end
+    Runtime.InputBusy = true
+    task.spawn(function()
+        local ok = pcall(function()
+            VirtualUser:Button1Down(Vector2.new(0, 0))
+            task.wait(0.04)
+        end)
+        pcall(function()
+            VirtualUser:Button1Up(Vector2.new(0, 0))
+        end)
+        Runtime.InputBusy = false
+        if not ok then
+            LogOnce("input_click", "VirtualUser click is unavailable")
+        end
+    end)
+    return true
+end
+
+local WeaponManager = {}
+local WeaponOrder = { "Melee", "Sword", "Gun", "Blox Fruit" }
+local ClickIndex = 1
+local DefaultSkillRange = {
+    Melee = 75,
+    Sword = 80,
+    Gun = 950,
+    ["Blox Fruit"] = 1000
+}
+
+local function ToolMatches(tool, group)
+    local tooltip = tool.ToolTip or ""
+    local name = tool.Name:lower()
+    if group == "Gun" then
+        return tooltip == "Gun"
+    elseif group == "Sword" then
+        return tooltip == "Sword"
+    elseif group == "Blox Fruit" then
+        return tooltip == "Blox Fruit" or tooltip == "Fruit"
+    elseif group == "Melee" then
+        return tooltip == "Melee" or name == "combat"
+    end
+    return false
+end
+
+function WeaponManager.HasWeapon(group)
+    local character = LocalPlayer.Character
+    local backpack = LocalPlayer:FindFirstChild("Backpack")
+    for _, container in ipairs({ character, backpack }) do
+        if container then
+            for _, tool in ipairs(container:GetChildren()) do
+                if tool:IsA("Tool") and ToolMatches(tool, group) then
+                    return true
+                end
+            end
+        end
+    end
+    if group == "Blox Fruit" and PlayerDetector.GetFruitName() then
+        return true
+    end
+    return false
+end
+
+function WeaponManager.IsEquipped(group)
+    local character = LocalPlayer.Character
+    local tool = character and character:FindFirstChildOfClass("Tool")
+    return tool and ToolMatches(tool, group) or false
+end
+
+function WeaponManager.EnsureEquipped(group)
+    if WeaponManager.IsEquipped(group) then
+        return true
+    end
+    if not WeaponManager.HasWeapon(group) then
+        return false
+    end
+
+    local character = LocalPlayer.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local backpack = LocalPlayer:FindFirstChild("Backpack")
+    if not humanoid then
+        return false
+    end
+    for _, container in ipairs({ backpack, character }) do
+        if container then
+            for _, tool in ipairs(container:GetChildren()) do
+                if tool:IsA("Tool") and ToolMatches(tool, group) then
+                    pcall(function()
+                        humanoid:EquipTool(tool)
+                    end)
+                    return false
+                end
+            end
+        end
+    end
+
+    -- Some client builds expose an eaten fruit through Data without a
+    -- selectable fruit Tool. In that case no equip action is required.
+    if group == "Blox Fruit" and PlayerDetector.GetFruitName() then
+        return true
+    end
+    return false
+end
+
+function WeaponManager.CanUseGroup(group)
+    return SettingsManager.IsWeaponEnabled(group)
+        and SettingsManager.IsClickEnabled(group)
+        and WeaponManager.HasWeapon(group)
+end
+
+function WeaponManager.GetSkillRange(group)
+    local configured = SettingsManager.GetWeaponGroup(group)["Range"]
+    return Number(configured, DefaultSkillRange[group] or 500, 1, 10000)
+end
+
+function WeaponManager.GetEnabledSkills()
+    local result = {}
+    for _, group in ipairs(WeaponOrder) do
+        if WeaponManager.CanUseGroup(group) then
+            for _, key in ipairs(SkillKeys[group]) do
+                if SettingsManager.IsSkillEnabled(group, key) then
+                    table.insert(result, { Group = group, Key = key })
+                end
+            end
+        end
+    end
+    return result
+end
+
+function WeaponManager.ActivateSkill(group, key)
+    if not Runtime.Current or Runtime.SafeZoneActive then
+        return false
+    end
+    if not WeaponManager.CanUseGroup(group) or not SettingsManager.IsSkillEnabled(group, key) then
+        return false
+    end
+    if not WeaponManager.EnsureEquipped(group) then
+        return false
+    end
+    local distance = Runtime.Current.Distance or 0
+    if distance > WeaponManager.GetSkillRange(group) then
+        return false
+    end
+    if not Input.HoldKey(key, SettingsManager.GetSkillHold(group, key)) then
+        return false
+    end
+    Runtime.NextSkillAt[group .. ":" .. key] = os.clock() + SettingsManager.GetSkillCooldown(group, key)
+    Runtime.NextSkill = os.clock() + math.max(SettingsManager.GetClickDelay(), 0.05)
+    return true
+end
+
+function WeaponManager.UpdateClick(now)
+    if not Runtime.Current or Runtime.SafeZoneActive or Runtime.InputBusy then
+        return
+    end
+    if now < Runtime.NextClick then
+        return
+    end
+
+    for attempt = 1, #WeaponOrder do
+        local group = WeaponOrder[ClickIndex]
+        ClickIndex = ClickIndex % #WeaponOrder + 1
+        if WeaponManager.CanUseGroup(group) then
+            local distance = Runtime.Current.Distance or 0
+            if distance <= WeaponManager.GetSkillRange(group) then
+                if not WeaponManager.EnsureEquipped(group) then
+                    Runtime.NextClick = now + 0.15
+                    return
+                end
+                if Input.Click() then
+                    Runtime.NextClick = now + SettingsManager.GetClickDelay()
+                    return
+                end
+            end
+        end
+        if attempt == #WeaponOrder then
+            Runtime.NextClick = now + math.min(0.2, SettingsManager.GetClickDelay())
+        end
+    end
+end
+
+local SkillManager = {}
+
+function SkillManager.GetCurrentMode()
+    local lowEnabled = SettingsManager.GetLowHealthRandomEnabled()
+    local current = Runtime.Current
+    if lowEnabled and current and current.HealthPercent then
+        local threshold = SettingsManager.GetLowHealthRandomThreshold()
+        if current.HealthPercent <= threshold then
+            Runtime.LowHealthActive = true
+        elseif Runtime.LowHealthActive and current.HealthPercent > threshold + 5 then
+            Runtime.LowHealthActive = false
+            Runtime.LowHealthTriggered = false
+        end
+    elseif not lowEnabled then
+        Runtime.LowHealthActive = false
+    end
+
+    if Runtime.LowHealthActive then
+        return "Random"
+    end
+    return SettingsManager.GetSkillMode()
+end
+
+function SkillManager.SelectCandidate(candidates, mode)
+    if #candidates == 0 then
+        return nil
+    end
+    if mode == "Random" then
+        return candidates[math.random(1, #candidates)]
+    end
+
+    local order = SettingsManager.GetNumberOrder()
+    for _, key in ipairs(order) do
+        for _, candidate in ipairs(candidates) do
+            if candidate.Key == key then
+                return candidate
+            end
+        end
+    end
+    return nil
+end
+
+function SkillManager.Update(now)
+    if not Runtime.Current or Runtime.SafeZoneActive or Runtime.InputBusy then
+        return
+    end
+    if now < Runtime.NextSkill then
+        return
+    end
+
+    local mode = SkillManager.GetCurrentMode()
+    if mode == "None" or mode == "Conflict" then
+        if mode == "Conflict" then
+            LogOnce("skill_mode_conflict", "Use Random and Use Number are both true; skill execution is paused.")
+        end
+        return
+    end
+    if Runtime.LowHealthActive and Runtime.LowHealthTriggered then
+        return
+    end
+
+    local candidates = {}
+    for _, candidate in ipairs(WeaponManager.GetEnabledSkills()) do
+        local key = candidate.Group .. ":" .. candidate.Key
+        local readyAt = Runtime.NextSkillAt[key] or 0
+        local distance = Runtime.Current.Distance or 0
+        if now >= readyAt and distance <= WeaponManager.GetSkillRange(candidate.Group) then
+            table.insert(candidates, candidate)
+        end
+    end
+
+    local selected = SkillManager.SelectCandidate(candidates, mode)
+    if not selected then
+        return
+    end
+    AimManager.ApplySkillAim(Runtime.Current)
+    if WeaponManager.ActivateSkill(selected.Group, selected.Key) then
+        if Runtime.LowHealthActive then
+            Runtime.LowHealthTriggered = true
+            Runtime.NextSkill = now + SettingsManager.GetLowHealthRandomCooldown()
+        else
+            Runtime.NextSkill = now + SettingsManager.GetSkillCooldown(selected.Group, selected.Key)
+        end
+    end
+end
+
+--========================================================
+-- RACE MANAGER
+--========================================================
+
+local RaceManager = {}
+
+function RaceManager.Stop()
+    Runtime.NextRace = os.clock() + 0.5
+end
+
+function RaceManager.Update(now)
+    if not SettingsManager.SyncRaceV4() then
+        return
+    end
+    if now < Runtime.NextRace then
+        return
+    end
+
+    local character = LocalPlayer.Character
+    if not AliveCharacter() then
+        return
+    end
+    local energy = character and character:FindFirstChild("RaceEnergy")
+    local transformed = character and character:FindFirstChild("RaceTransformed")
+    if not energy or not transformed then
+        return
+    end
+    if transformed.Value then
+        return
+    end
+
+    local required = Number(SettingsManager.Path({ "Race V4", "Energy Required" }, 1), 1, 0, 100000)
+    if energy.Value < required then
+        return
+    end
+
+    local backpack = LocalPlayer:FindFirstChild("Backpack")
+    local awakening = backpack and backpack:FindFirstChild("Awakening")
+    if not awakening and character then
+        awakening = character:FindFirstChild("Awakening")
+    end
+    local remote = awakening and awakening:FindFirstChild("RemoteFunction")
+    if remote and remote:IsA("RemoteFunction") then
+        pcall(function()
+            remote:InvokeServer(true)
+        end)
+    else
+        Input.HoldKey("Y", 0.05)
+    end
+
+    Runtime.NextRace = now + Number(SettingsManager.Path({ "Race V4", "Retry Delay" }, 3), 3, 0.5, 30)
+end
+
+--========================================================
+-- DODGE / DASH MANAGER
+--========================================================
+
+local DodgeManager = {}
+
+function DodgeManager.DetectSkill(snapshot)
+    if not snapshot or not snapshot.Humanoid then
+        return false
+    end
+    local animator = snapshot.Humanoid:FindFirstChildOfClass("Animator")
+    if not animator then
+        return false
+    end
+    local found = false
+    pcall(function()
+        for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+            local name = track.Animation and track.Animation.Name or ""
+            local lowered = name:lower()
+            if lowered:find("attack") or lowered:find("skill") or lowered:find("shoot")
+                or lowered:find("slash") or lowered:find("punch") then
+                found = true
+                break
+            end
+        end
+    end)
+    return found
+end
+
+function DodgeManager.Update(now)
+    if not Bool(SettingsManager.Path({ "Dodge Skill Player" }, false), false) then
+        Runtime.DodgeUntil = 0
+        Runtime.DodgeDirection = nil
+        return
+    end
+    local snapshot = Runtime.Current
+    if not snapshot or Runtime.SafeZoneActive or now < Runtime.NextDodge then
+        return
+    end
+    if DodgeManager.DetectSkill(snapshot) then
+        MovementManager.RequestDodge(snapshot, now)
+        Runtime.NextDodge = now + 1.5
+    end
+end
+
+function DodgeManager.UpdateDash(now)
+    local enabled = Bool(SettingsManager.Path({ "Spam Dash" }, false), false)
+    if not enabled or not AliveCharacter() or Runtime.SafeZoneActive or Runtime.InputBusy or now < Runtime.NextDash then
+        return
+    end
+
+    local remote = ReplicatedStorage:FindFirstChild("Remotes")
+    remote = remote and remote:FindFirstChild("CommE")
+    if remote and remote:IsA("RemoteEvent") then
+        pcall(function()
+            remote:FireServer("Dash")
+        end)
+    else
+        LogOnce("dash_remote", "Spam Dash: CommE is unavailable")
+    end
+    Runtime.NextDash = now + Number(SettingsManager.Path({ "Dash Delay" }, 0.35), 0.35, 0.1, 30)
+end
+
+--========================================================
+-- SERVER MANAGER
+--========================================================
+
+local ServerManager = {}
+
+function ServerManager.Hop(manual)
+    local now = os.clock()
+    if now - Runtime.LastHopAttempt < (manual and 2 or 5) then
+        return false
+    end
+
+    Input.ReleaseAll()
+    MovementManager.Stop()
+    TargetManager.Clear("hop", false)
+    Runtime.Phase = "SERVER_CHECK"
+    Runtime.LastHopAttempt = now
+
+    local ok = pcall(function()
+        TeleportService:Teleport(game.PlaceId, LocalPlayer)
+    end)
+    if not ok then
+        LogOnce("hop_failed", "Server hop failed; automatic retry will be delayed.")
+        Runtime.NextServer = now + 30
+        return false
+    end
+    return true
+end
+
+function ServerManager.Update(now)
+    local auto = Bool(SettingsManager.Path({ "Server Hop", "Auto" }, false), false)
+    if not auto or Runtime.Current or Runtime.InputBusy or Runtime.SafeZoneActive then
+        return
+    end
+    if now < Runtime.NextServer then
+        return
+    end
+    local noTargetSeconds = Number(SettingsManager.Path({ "Server Hop", "No Target Seconds" }, 8), 8, 3, 300)
+    if Runtime.LastEligibleCount == 0 and Runtime.NoEligibleSince and now - Runtime.NoEligibleSince >= noTargetSeconds then
+        local cooldown = Number(SettingsManager.Path({ "Server Hop", "Cooldown" }, 30), 30, 5, 3600)
+        Runtime.NextServer = now + cooldown
+        ServerManager.Hop(false)
+    end
+end
+
+--========================================================
+-- YMIR UI
+--========================================================
+
+local Theme = {
+    Background = Color3.fromRGB(18, 21, 34),
+    Card = Color3.fromRGB(35, 40, 59),
+    CardDark = Color3.fromRGB(27, 32, 49),
+    Accent = Color3.fromRGB(177, 147, 255),
+    AccentDark = Color3.fromRGB(119, 83, 220),
+    White = Color3.fromRGB(248, 248, 255),
+    Gray = Color3.fromRGB(165, 168, 193),
+    Green = Color3.fromRGB(49, 226, 111),
+    Red = Color3.fromRGB(255, 78, 100)
+}
+
+local YmirUI = {}
+local Screen, Main, StatusText, StatusDot, StatusFrame
+local EarnedValue, TimeValue, KillsValue, TotalValue
+local TargetName, TargetLevel, DistanceValue, Progress
+local TargetBounty, TargetHealth, Avatar
+local TargetData = { UserId = nil }
+local UIStats = {
+    Earned = 0,
+    Kills = 0,
+    TotalBounty = nil,
+    StartTime = os.clock()
+}
+
+local function Corner(object, radius)
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, radius or 16)
+    corner.Parent = object
+    return corner
+end
+
+local function Stroke(object, color, transparency)
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = color or Theme.Accent
+    stroke.Thickness = 1
+    stroke.Transparency = transparency or 0.7
+    stroke.Parent = object
+    return stroke
+end
+
+local function Label(parent, text, size, position, color, font)
+    local label = Instance.new("TextLabel")
+    label.BackgroundTransparency = 1
+    label.Text = text
+    label.Size = size
+    label.Position = position
+    label.TextColor3 = color or Theme.White
+    label.Font = font or Enum.Font.Gotham
+    label.TextSize = 14
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.Parent = parent
+    return label
+end
+
+local function Button(parent, text, size, position, background)
+    local button = Instance.new("TextButton")
+    button.Size = size
+    button.Position = position
+    button.BackgroundColor3 = background
+    button.Text = text
+    button.TextColor3 = Theme.White
+    button.TextSize = 16
+    button.Font = Enum.Font.GothamMedium
+    button.AutoButtonColor = false
+    button.Parent = parent
+    Corner(button, 17)
+    button.MouseEnter:Connect(function()
+        TweenService:Create(button, TweenInfo.new(0.15), { BackgroundColor3 = Theme.AccentDark }):Play()
+    end)
+    button.MouseLeave:Connect(function()
+        TweenService:Create(button, TweenInfo.new(0.15), { BackgroundColor3 = background }):Play()
+    end)
+    return button
+end
+
+local function StatRow(parent, y, icon, title, value)
+    local iconLabel = Label(parent, icon, UDim2.fromOffset(25, 32), UDim2.fromOffset(22, y), Theme.Accent)
+    iconLabel.TextSize = 18
+    local name = Label(parent, title, UDim2.new(0.55, 0, 0, 32), UDim2.fromOffset(52, y), Theme.Gray)
+    name.TextSize = 16
+    local amount = Label(parent, value, UDim2.new(0.35, -15, 0, 32), UDim2.new(0.65, 0, 0, y), Theme.White, Enum.Font.GothamMedium)
+    amount.TextSize = 16
+    amount.TextXAlignment = Enum.TextXAlignment.Right
+    return amount
+end
+
+local function UpdateAvatar(userId)
+    TargetData.UserId = userId
+    if not userId then
+        Avatar.Image = ""
+        return
+    end
+    Avatar.Image = "" -- Do not show the previous target while loading.
+    task.spawn(function()
+        local success, image = pcall(function()
+            return Players:GetUserThumbnailAsync(userId, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size150x150)
+        end)
+        if success and TargetData.UserId == userId and Avatar.Parent then
+            Avatar.Image = image
+        end
+    end)
+end
+
+function YmirUI.ClearTarget()
+    TargetData = { UserId = nil }
+    TargetName.Text = "No Target"
+    TargetLevel.Text = "Waiting for a valid target"
+    DistanceValue.Text = "—"
+    TargetBounty.Text = "—"
+    TargetHealth.Text = "—"
+    Progress.Size = UDim2.fromScale(0, 1)
+    UpdateAvatar(nil)
+end
+
+function YmirUI.UpdateSession(earned, kills, total)
+    if earned ~= nil then UIStats.Earned = earned end
+    if kills ~= nil then UIStats.Kills = kills end
+    UIStats.TotalBounty = total
+    EarnedValue.Text = "+" .. FormatNumber(UIStats.Earned)
+    KillsValue.Text = tostring(UIStats.Kills)
+    TotalValue.Text = FormatNumber(UIStats.TotalBounty)
+end
+
+function YmirUI.SetRaceV4(enabled)
+    SettingsManager.SetRaceV4(enabled)
+end
+
+function YmirUI.UpdateTarget(snapshot)
+    if not snapshot then
+        YmirUI.ClearTarget()
+        return
+    end
+    if TargetData.UserId ~= snapshot.UserId then
+        TargetData.UserId = snapshot.UserId
+        UpdateAvatar(snapshot.UserId)
+    end
+    TargetName.Text = snapshot.Username
+    TargetLevel.Text = "Lv. " .. FormatNumber(snapshot.Level) .. " • Sea " .. (snapshot.Sea or "—")
+    DistanceValue.Text = FormatNumber(snapshot.Distance) .. " studs"
+    TargetBounty.Text = FormatNumber(snapshot.Bounty)
+    TargetHealth.Text = FormatNumber(snapshot.HealthPercent) .. "%"
+    Progress.Size = UDim2.fromScale(math.clamp((snapshot.Distance or 0) / 800, 0, 1), 1)
+end
+
+function YmirUI.SetTarget(player)
+    if not player or player.Parent ~= Players then
+        YmirUI.ClearTarget()
+        return
+    end
+    local snapshot = PlayerDetector.GetSnapshot(player, os.clock())
+    YmirUI.UpdateTarget(snapshot)
+end
+
+function YmirUI.SetStatus(status)
+    StatusText.Text = status
+    local running = status == "Running"
+    StatusDot.BackgroundColor3 = running and Theme.Green or Theme.Red
+end
+
+function YmirUI.SetPhase(phase)
+    if StatusFrame then
+        StatusFrame:SetAttribute("YmirPhase", phase)
+    end
+end
+
+function YmirUI.Create()
+    if PlayerGui:FindFirstChild("YmirBountyUI") then
+        PlayerGui.YmirBountyUI:Destroy()
+    end
+
+    Screen = Instance.new("ScreenGui")
+    Screen.Name = "YmirBountyUI"
+    Screen.ResetOnSpawn = false
+    Screen.IgnoreGuiInset = true
+    Screen.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    Screen.Parent = PlayerGui
+
+    Main = Instance.new("Frame")
+    Main.Name = "Main"
+    Main.Size = UDim2.fromScale(0.76, 0.61)
+    Main.Position = UDim2.fromScale(0.5, 0.5)
+    Main.AnchorPoint = Vector2.new(0.5, 0.5)
+    Main.BackgroundColor3 = Theme.Background
+    Main.BorderSizePixel = 0
+    Main.Parent = Screen
+    Corner(Main, 26)
+    Stroke(Main, Color3.fromRGB(80, 75, 125), 0.55)
+
+    local sizeConstraint = Instance.new("UISizeConstraint")
+    sizeConstraint.MinSize = Vector2.new(650, 380)
+    sizeConstraint.MaxSize = Vector2.new(1100, 560)
+    sizeConstraint.Parent = Main
+
+    local Header = Instance.new("Frame")
+    Header.Size = UDim2.new(1, -36, 0, 65)
+    Header.Position = UDim2.fromOffset(18, 5)
+    Header.BackgroundTransparency = 1
+    Header.Parent = Main
+
+    local function WindowDot(x, color)
+        local dot = Instance.new("Frame")
+        dot.Size = UDim2.fromOffset(16, 16)
+        dot.Position = UDim2.fromOffset(x, 25)
+        dot.BackgroundColor3 = color
+        dot.BorderSizePixel = 0
+        dot.Parent = Header
+        Corner(dot, 20)
+    end
+    WindowDot(5, Color3.fromRGB(255, 75, 91))
+    WindowDot(32, Color3.fromRGB(255, 190, 47))
+    WindowDot(59, Color3.fromRGB(40, 220, 103))
+
+    local Logo = Label(Header, "▲", UDim2.fromOffset(45, 45), UDim2.fromOffset(108, 10), Theme.Accent, Enum.Font.GothamBold)
+    Logo.TextSize = 34
+    Logo.TextXAlignment = Enum.TextXAlignment.Center
+    local Brand = Label(Header, "Ymir", UDim2.fromOffset(75, 45), UDim2.fromOffset(155, 10), Theme.White, Enum.Font.GothamBold)
+    Brand.TextSize = 23
+
+    local Divider = Instance.new("Frame")
+    Divider.Size = UDim2.fromOffset(2, 28)
+    Divider.Position = UDim2.fromOffset(240, 19)
+    Divider.BackgroundColor3 = Theme.Gray
+    Divider.BackgroundTransparency = 0.6
+    Divider.Parent = Header
+    local Subtitle = Label(Header, "Bounty Hunt", UDim2.fromOffset(160, 45), UDim2.fromOffset(260, 10), Theme.Gray)
+    Subtitle.TextSize = 19
+
+    StatusFrame = Instance.new("Frame")
+    StatusFrame.Size = UDim2.fromOffset(125, 38)
+    StatusFrame.Position = UDim2.new(1, -145, 0, 14)
+    StatusFrame.BackgroundColor3 = Theme.Card
+    StatusFrame.Parent = Header
+    Corner(StatusFrame, 20)
+    StatusDot = Instance.new("Frame")
+    StatusDot.Size = UDim2.fromOffset(12, 12)
+    StatusDot.Position = UDim2.fromOffset(15, 13)
+    StatusDot.BackgroundColor3 = Theme.Red
+    StatusDot.Parent = StatusFrame
+    Corner(StatusDot, 20)
+    StatusText = Label(StatusFrame, "Stopped", UDim2.new(1, -38, 1, 0), UDim2.fromOffset(34, 0), Theme.White)
+    StatusText.TextSize = 15
+
+    local Session = Instance.new("Frame")
+    Session.Name = "Session"
+    Session.Size = UDim2.new(0.485, -5, 0.66, 0)
+    Session.Position = UDim2.new(0, 18, 0, 75)
+    Session.BackgroundColor3 = Theme.Card
+    Session.Parent = Main
+    Corner(Session, 24)
+    local SessionTitle = Label(Session, "SESSION", UDim2.new(1, -40, 0, 30), UDim2.fromOffset(22, 17), Theme.Gray, Enum.Font.GothamBold)
+    SessionTitle.TextSize = 16
+
+    EarnedValue = Label(Session, "+0", UDim2.new(1, -40, 0, 65), UDim2.fromOffset(22, 48), Theme.White, Enum.Font.GothamBold)
+    EarnedValue.TextSize = 39
+    local EarnedDescription = Label(Session, "Bounty earned", UDim2.new(1, -40, 0, 30), UDim2.fromOffset(22, 108), Theme.Gray)
+    EarnedDescription.TextSize = 16
+
+    local Separator = Instance.new("Frame")
+    Separator.Size = UDim2.new(1, -44, 0, 1)
+    Separator.Position = UDim2.fromOffset(22, 151)
+    Separator.BackgroundColor3 = Theme.Gray
+    Separator.BackgroundTransparency = 0.75
+    Separator.Parent = Session
+
+    TimeValue = StatRow(Session, 166, "◷", "Time elapsed", "00:00:00")
+    KillsValue = StatRow(Session, 205, "☠", "Kills", "0")
+    TotalValue = StatRow(Session, 244, "◇", "Total bounty", "—")
+
+    local Target = Instance.new("Frame")
+    Target.Name = "Target"
+    Target.Size = UDim2.new(0.485, -5, 0.66, 0)
+    Target.Position = UDim2.new(0.515, -13, 0, 75)
+    Target.BackgroundColor3 = Theme.Card
+    Target.Parent = Main
+    Corner(Target, 24)
+    local TargetTitle = Label(Target, "TARGET", UDim2.new(1, -40, 0, 30), UDim2.fromOffset(22, 17), Theme.Gray, Enum.Font.GothamBold)
+    TargetTitle.TextSize = 16
+
+    local AvatarBorder = Instance.new("Frame")
+    AvatarBorder.Size = UDim2.fromOffset(94, 94)
+    AvatarBorder.Position = UDim2.fromOffset(22, 49)
+    AvatarBorder.BackgroundColor3 = Theme.AccentDark
+    AvatarBorder.Parent = Target
+    Corner(AvatarBorder, 100)
+    Avatar = Instance.new("ImageLabel")
+    Avatar.Size = UDim2.new(1, -8, 1, -8)
+    Avatar.Position = UDim2.fromOffset(4, 4)
+    Avatar.BackgroundColor3 = Theme.CardDark
+    Avatar.Parent = AvatarBorder
+    Avatar.ScaleType = Enum.ScaleType.Crop
+    Corner(Avatar, 100)
+
+    TargetName = Label(Target, "No Target", UDim2.new(1, -145, 0, 38), UDim2.fromOffset(135, 57), Theme.White, Enum.Font.GothamBold)
+    TargetName.TextSize = 23
+    TargetLevel = Label(Target, "Waiting for a valid target", UDim2.new(1, -145, 0, 30), UDim2.fromOffset(135, 93), Theme.Gray)
+    TargetLevel.TextSize = 16
+
+    local DistanceTitle = Label(Target, "Distance", UDim2.new(0.5, 0, 0, 30), UDim2.fromOffset(22, 153), Theme.Gray)
+    DistanceTitle.TextSize = 16
+    DistanceValue = Label(Target, "—", UDim2.new(0.5, -22, 0, 30), UDim2.new(0.5, 0, 0, 153), Theme.White, Enum.Font.GothamMedium)
+    DistanceValue.TextSize = 16
+    DistanceValue.TextXAlignment = Enum.TextXAlignment.Right
+
+    local ProgressBG = Instance.new("Frame")
+    ProgressBG.Size = UDim2.new(1, -44, 0, 6)
+    ProgressBG.Position = UDim2.fromOffset(22, 188)
+    ProgressBG.BackgroundColor3 = Color3.fromRGB(72, 76, 102)
+    ProgressBG.Parent = Target
+    Corner(ProgressBG, 10)
+    Progress = Instance.new("Frame")
+    Progress.Size = UDim2.fromScale(0, 1)
+    Progress.BackgroundColor3 = Theme.Accent
+    Progress.Parent = ProgressBG
+    Corner(Progress, 10)
+
+    TargetBounty = StatRow(Target, 211, "♥", "Bounty", "—")
+    TargetHealth = StatRow(Target, 250, "♥", "Health", "—")
+
+    local FooterY = 0.84
+    local ResetButton = Button(Main, "↶   Reset", UDim2.new(0.19, 0, 0, 48), UDim2.new(0, 18, FooterY, 0), Color3.fromRGB(39, 46, 65))
+    local HopButton = Button(Main, "⚒   Hop Server", UDim2.new(0.24, 0, 0, 48), UDim2.new(0.51, 0, FooterY, 0), Color3.fromRGB(39, 43, 64))
+    local SkipButton = Button(Main, "▶   Skip Target", UDim2.new(0.22, 0, 0, 48), UDim2.new(0.77, -5, FooterY, 0), Color3.fromRGB(248, 247, 255))
+    SkipButton.TextColor3 = Color3.fromRGB(35, 34, 53)
+
+    ResetButton.MouseButton1Click:Connect(function()
+        if Runtime.Actions.Reset then Runtime.Actions.Reset() end
+    end)
+    HopButton.MouseButton1Click:Connect(function()
+        if Runtime.Actions.Hop then Runtime.Actions.Hop() end
+    end)
+    SkipButton.MouseButton1Click:Connect(function()
+        if Runtime.Actions.Skip then Runtime.Actions.Skip() end
+    end)
+
+    local dragging = false
+    local dragStart
+    local startPosition
+    Header.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPosition = Main.Position
+        end
+    end)
+    local inputChanged = UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            local delta = input.Position - dragStart
+            Main.Position = UDim2.new(startPosition.X.Scale, startPosition.X.Offset + delta.X, startPosition.Y.Scale, startPosition.Y.Offset + delta.Y)
+        end
+    end)
+    local inputEnded = UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+    table.insert(Runtime.Connections, inputChanged)
+    table.insert(Runtime.Connections, inputEnded)
+
+    YmirUI.ClearTarget()
+    YmirUI.UpdateSession(0, 0, nil)
+    YmirUI.SetStatus("Stopped")
+end
+
+--========================================================
+-- SESSION / ORCHESTRATOR
+--========================================================
+
+local function ResetSession()
+    local bounty = PlayerDetector.GetBounty(LocalPlayer)
+    Runtime.Session = {
+        Start = os.clock(),
+        BaselineBounty = bounty,
+        LastBounty = bounty,
+        Earned = 0,
+        Kills = 0,
+        TotalBounty = bounty
+    }
+    UIStats.StartTime = Runtime.Session.Start
+    YmirUI.UpdateSession(0, 0, bounty)
+    Log("Session statistics reset; Settings and current target were not changed.")
+end
+
+local function UpdateUI(now)
+    local bounty = PlayerDetector.GetBounty(LocalPlayer)
+    if bounty ~= nil then
+        if Runtime.Session.BaselineBounty == nil then
+            Runtime.Session.BaselineBounty = bounty
+            Runtime.Session.LastBounty = bounty
+        end
+        if Runtime.Session.LastBounty and bounty > Runtime.Session.LastBounty then
+            Runtime.Session.Earned = Runtime.Session.Earned + (bounty - Runtime.Session.LastBounty)
+        end
+        Runtime.Session.LastBounty = bounty
+        Runtime.Session.TotalBounty = bounty
+    end
+
+    local elapsed = math.max(0, math.floor(now - Runtime.Session.Start))
+    TimeValue.Text = string.format("%02d:%02d:%02d", math.floor(elapsed / 3600), math.floor((elapsed % 3600) / 60), elapsed % 60)
+    YmirUI.UpdateSession(Runtime.Session.Earned, Runtime.Session.Kills, Runtime.Session.TotalBounty)
+    YmirUI.UpdateTarget(Runtime.Current)
+    YmirUI.SetPhase(Runtime.Phase)
+end
+
+local function StopFeatures(clearTarget)
+    Input.ReleaseAll()
+    MovementManager.Stop()
+    SafeZoneManager.Stop()
+    AimManager.Clear()
+    Runtime.LowHealthActive = false
+    Runtime.DodgeDirection = nil
+    Runtime.DodgeUntil = 0
+    if clearTarget then
+        TargetManager.Clear("stopped", false)
+    end
+end
+
+local function Tick(dt)
+    local now = os.clock()
+
+    -- Reconcile Race V4 even while the master switch is off so an external
+    -- toggle can never leave two contradictory sources behind.
+    SafeCall("Settings", SettingsManager.SyncRaceV4)
+
+    if not SettingsManager.IsEnabled() then
+        if Runtime.WasRunning then
+            StopFeatures(true)
+            Runtime.WasRunning = false
+            Runtime.Phase = "STOPPED"
+            YmirUI.SetStatus("Stopped")
+            YmirUI.ClearTarget()
+        end
+        if now >= Runtime.NextUI then
+            UpdateUI(now)
+            Runtime.NextUI = now + 0.5
+        end
+        return
+    end
+
+    if not Runtime.WasRunning then
+        Runtime.WasRunning = true
+        Runtime.Phase = "INITIALIZING"
+        Runtime.NoEligibleSince = nil
+        Runtime.NextScan = now
+        YmirUI.SetStatus("Running")
+    end
+
+    SafeZoneManager.Update(now)
+    local snapshot = TargetManager.Refresh(now)
+
+    if not snapshot and not Runtime.SafeZoneActive and now >= Runtime.NextScan then
+        TargetManager.Scan(now)
+        snapshot = Runtime.Current
+        Runtime.NextScan = now + 0.25
+    end
+
+    if snapshot then
+        if Runtime.SafeZoneActive then
+            Runtime.Phase = "MONITORING"
+        elseif Runtime.MovementState == "ENGAGING" then
+            Runtime.Phase = "ENGAGING"
+        else
+            Runtime.Phase = "TRACKING"
+        end
+        AimManager.AddSample(snapshot, now)
+        AimManager.UpdateCamera(snapshot, now)
+        Runtime.PreviousTargetHealth = {
+            UserId = snapshot.UserId,
+            Health = snapshot.Health,
+            Time = now
+        }
+    else
+        if not Runtime.SafeZoneActive and Runtime.Phase ~= "NEXT_TARGET" and Runtime.Phase ~= "COMPLETED" then
+            Runtime.Phase = "SCANNING"
+        end
+        AimManager.Clear()
+    end
+
+    MovementManager.Update(dt, snapshot, now)
+    if now >= Runtime.NextCombat then
+        WeaponManager.UpdateClick(now)
+        SkillManager.Update(now)
+        DodgeManager.Update(now)
+        DodgeManager.UpdateDash(now)
+        RaceManager.Update(now)
+        Runtime.NextCombat = now + 0.05
+    end
+
+    ServerManager.Update(now)
+
+    if now >= Runtime.NextUI then
+        UpdateUI(now)
+        Runtime.NextUI = now + 0.25
+    end
+end
+
+--========================================================
+-- BOOT / CLEAN RELOAD
+--========================================================
+
+local function DestroySystem()
+    for _, connection in ipairs(Runtime.Connections) do
+        pcall(function() connection:Disconnect() end)
+    end
+    Runtime.Connections = {}
+    if Runtime.Heartbeat then
+        pcall(function() Runtime.Heartbeat:Disconnect() end)
+        Runtime.Heartbeat = nil
+    end
+    DisconnectTargetDeath()
+    StopFeatures(false)
+    if Screen and Screen.Parent then
+        Screen:Destroy()
+    end
+    if Env.YmirRuntime == DestroySystem then
+        Env.YmirRuntime = nil
+    end
+end
+
+if type(Env.YmirRuntime) == "function" then
+    pcall(Env.YmirRuntime)
+end
+
+YmirUI.Create()
+ResetSession()
+
+Runtime.Actions.Reset = ResetSession
+Runtime.Actions.Skip = function()
+    TargetManager.Skip()
+    Runtime.NextScan = os.clock()
+end
+Runtime.Actions.Hop = function()
+    ServerManager.Hop(true)
+end
+
+table.insert(Runtime.Connections, Players.PlayerRemoving:Connect(function(player)
+    TargetManager.OnPlayerRemoving(player)
+end))
+
+table.insert(Runtime.Connections, LocalPlayer.CharacterAdded:Connect(function()
+    Input.ReleaseAll()
+    AimManager.Clear()
+    Runtime.SafeZoneActive = false
+    Runtime.SafeZonePosition = nil
+    Runtime.MovementState = "RECOVERING"
+    Runtime.NextScan = os.clock() + 0.5
+end))
+
+Runtime.Heartbeat = RunService.Heartbeat:Connect(function(dt)
+    SafeCall("Scheduler", Tick, dt)
+end)
+
+Env.YmirRuntime = DestroySystem
+Env.YmirBountyUI = YmirUI
+_G.AutoRaceV4 = SettingsManager.SyncRaceV4()
+
+Log("Auto Bounty Hunt V2 loaded with live settings and unified scheduling.")
